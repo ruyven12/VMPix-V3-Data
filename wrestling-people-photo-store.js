@@ -23,12 +23,16 @@ const SOURCE_SQL = `SELECT p.*, ${RELATIONSHIPS_SQL} AS relationship_fingerprint
 const LOAD_SQL = `SELECT c.*, to_jsonb(p) AS current_person, ${RELATIONSHIPS_SQL} AS current_relationship_fingerprint,
   coalesce((SELECT jsonb_agg(jsonb_build_object('album_id', a.album_id, 'fingerprint', a.fingerprint, 'verified_at', a.verified_at))
     FROM wrestling_photo_album_metadata a WHERE a.album_id IN
-      (SELECT entry->>'album_id' FROM jsonb_array_elements(coalesce(c.verified->'albums', '[]'::jsonb)) entry)), '[]'::jsonb) AS current_albums
+      (SELECT entry->>'album_id' FROM jsonb_array_elements(coalesce(c.verified->'albums', '[]'::jsonb)
+        || coalesce(c.last_attempt->'known'->'albums', '[]'::jsonb)) entry)), '[]'::jsonb) AS current_albums
   FROM wrestling_person_photo_counts c JOIN wrestling_people p ON p.id = c.person_id WHERE c.person_id = ANY($1::int[])`;
 const ATTEMPT_SQL = `INSERT INTO wrestling_person_photo_counts (person_id, verified, last_attempt, attempt_started_at)
   VALUES ($1, $2::jsonb, $3::jsonb, $4::timestamptz)
   ON CONFLICT (person_id) DO UPDATE SET verified = coalesce(EXCLUDED.verified, wrestling_person_photo_counts.verified),
-    last_attempt = EXCLUDED.last_attempt, attempt_started_at = EXCLUDED.attempt_started_at
+    last_attempt = EXCLUDED.last_attempt || CASE WHEN NOT (EXCLUDED.last_attempt ? 'known')
+      AND wrestling_person_photo_counts.last_attempt ? 'known'
+      THEN jsonb_build_object('known', wrestling_person_photo_counts.last_attempt->'known') ELSE '{}'::jsonb END,
+    attempt_started_at = EXCLUDED.attempt_started_at
   WHERE wrestling_person_photo_counts.attempt_started_at <= EXCLUDED.attempt_started_at
     AND NOT (wrestling_person_photo_counts.last_attempt->>'id' = EXCLUDED.last_attempt->>'id'
       AND wrestling_person_photo_counts.last_attempt->>'status' = 'complete' AND EXCLUDED.last_attempt->>'status' <> 'complete') RETURNING *`;
@@ -56,18 +60,32 @@ function albumRecord(albumId, photos) {
 
 function project(row, requestedPerson, now, maxAgeMs) {
   const v = row?.verified;
+  const k = row?.last_attempt?.known;
+  const current = new Map((row?.current_albums || []).map(album => [album.album_id, album]));
+  // A known subset is historical evidence, not a freshness/completeness claim. Source or album
+  // fingerprint changes invalidate it; elapsed time alone must not erase durable partial counts.
+  const knownValid = k?.definition === DEFINITION && k.person_id === Number(requestedPerson.id)
+    && Number.isSafeInteger(k.photo_count) && k.photo_count >= 0 && validTime(k.calculated_at)
+    && Date.parse(k.calculated_at) <= now && Array.isArray(k.albums) && k.albums.length > 0
+    && k.identity_fingerprint === identity(requestedPerson) && k.identity_fingerprint === identity(row.current_person)
+    && k.relationship_fingerprint === row.current_relationship_fingerprint
+    && k.albums.every(album => current.get(album.album_id)?.fingerprint === album.fingerprint);
+  const known = { knownCount: knownValid ? k.photo_count : null, knownAt: knownValid ? k.calculated_at : null,
+    knownStatus: knownValid ? 'partial' : k ? 'stale' : 'unavailable',
+    knownCoverage: knownValid ? k.coverage : null, verifiedCount: null,
+    lastAttemptReason: row?.last_attempt?.reason || '' };
   const valid = v?.definition === DEFINITION && v.complete === true && v.person_id === Number(requestedPerson.id)
     && Number.isSafeInteger(v.photo_count) && v.photo_count >= 0 && validTime(v.verified_at)
     && Array.isArray(v.albums) && v.albums.length > 0;
-  if (!valid) return { count: 0, status: 'unavailable', source: 'none', verifiedAt: null, complete: false,
-    lastAttemptStatus: row?.last_attempt?.status || 'unavailable', warning: 'No verified individual photo count is stored.' };
-  const current = new Map((row.current_albums || []).map(album => [album.album_id, album]));
+  if (!valid) return { ...known, count: knownValid ? k.photo_count : 0,
+    status: knownValid ? 'partial' : 'unavailable', source: knownValid ? 'postgres_partial' : 'none', verifiedAt: null, complete: false,
+    lastAttemptStatus: row?.last_attempt?.status || 'unavailable', warning: 'No verified complete individual photo count is stored.' };
   const stale = row.last_attempt?.status !== 'complete' || v.identity_fingerprint !== identity(requestedPerson)
     || v.identity_fingerprint !== identity(row.current_person) || v.relationship_fingerprint !== row.current_relationship_fingerprint
     || now - Date.parse(v.verified_at) > maxAgeMs || Date.parse(v.verified_at) > now
     || v.albums.some(album => current.get(album.album_id)?.fingerprint !== album.fingerprint
       || !validTime(album.verified_at) || now - Date.parse(album.verified_at) > maxAgeMs || Date.parse(album.verified_at) > now);
-  return { count: v.photo_count, status: stale ? 'stale' : 'complete', source: 'postgres_verified',
+  return { ...known, verifiedCount: v.photo_count, count: v.photo_count, status: stale ? 'stale' : 'complete', source: 'postgres_verified',
     verifiedAt: v.verified_at, complete: !stale, lastAttemptStatus: row.last_attempt?.status || 'unavailable',
     coverage: { album_count: v.albums.length, scope: 'resolved_match_albums_of_related_shows' },
     warning: stale ? 'Last-known-good count; current relationship, album freshness, or refresh verification is incomplete.' : '' };
@@ -127,7 +145,8 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
     let verified = null;
     const last = { ...attempt, finished_at: new Date(clock()).toISOString(),
       status: ['complete', 'partial', 'failed', 'unavailable'].includes(result?.status) ? result.status : 'failed',
-      reason: result?.complete ? '' : 'album_coverage_incomplete' };
+      reason: result?.complete ? '' : result?.provider_failures > 0 ? 'provider_failure'
+        : result?.missing_archive_metadata > 0 ? 'missing_archive_metadata' : 'album_coverage_incomplete' };
     const client = guardClient(await db.connect());
     let committed = false;
     let publicationError;
@@ -139,32 +158,43 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
       const current = await readSource(person.id, client);
       if (!current || identity(current) !== identity(person) || current.relationship_fingerprint !== person.relationship_fingerprint) {
         last.status = 'partial'; last.reason = 'source_changed';
-      } else if (result?.complete === true && result.status === 'complete' && Number(result.person_id) === Number(person.id)
-        && ids.length && ids.every(id => byId.has(id) && acceptableAge(byId.get(id).verified_at))) {
+      } else if (Number(result?.person_id) === Number(person.id)) {
+        const knownIds = ids.filter(id => byId.has(id) && acceptableAge(byId.get(id).verified_at));
         const tokens = new Set([normalize(person.name), ...words(person.aliases)]);
         const matched = new Set();
-        ids.forEach(id => byId.get(id).metadata.photos.forEach(photo => {
+        knownIds.forEach(id => byId.get(id).metadata.photos.forEach(photo => {
           if (photo.caption.split(';').map(normalize).some(token => tokens.has(token))) matched.add(photo.image_key);
         }));
-        if (matched.size !== result.verified_count) throw fail('count_verification_mismatch');
-        verified = { definition: DEFINITION, complete: true, person_id: Number(person.id), photo_count: matched.size,
+        const evidence = { definition: DEFINITION, person_id: Number(person.id), photo_count: matched.size,
           identity_fingerprint: identity(person), relationship_fingerprint: person.relationship_fingerprint,
-          verified_at: last.finished_at, albums: ids.map(id => {
+          albums: knownIds.map(id => {
             const album = byId.get(id);
             return { album_id: id, fingerprint: album.fingerprint, verified_at: album.verified_at,
               pages: album.metadata.coverage.pages, image_records: album.metadata.coverage.image_records };
           }) };
-      } else if (last.status === 'complete') {
+        if (knownIds.length) last.known = { ...evidence, calculated_at: last.finished_at,
+          coverage: { complete_album_count: knownIds.length, resolved_album_count: ids.length,
+            missing_archive_metadata: Number.isSafeInteger(result.missing_archive_metadata) ? result.missing_archive_metadata : 0,
+            unresolved_albums: Number.isSafeInteger(result.unresolved_albums) ? result.unresolved_albums : null,
+            provider_failures: Number.isSafeInteger(result.provider_failures) ? result.provider_failures : 0,
+            scope: 'resolved_match_albums_of_related_shows' } };
+        if (result.complete === true && result.status === 'complete' && ids.length && knownIds.length === ids.length) {
+          if (matched.size !== result.verified_count) throw fail('count_verification_mismatch');
+          verified = { ...evidence, complete: true, verified_at: last.finished_at };
+        }
+      }
+      if (!verified && last.status === 'complete') {
         last.status = 'partial'; last.reason = 'album_coverage_incomplete';
       }
       // Fence older attempts before modifying shared metadata. A losing attempt is rolled back.
       const saved = await client.query(ATTEMPT_SQL, [person.id, verified && JSON.stringify(verified), JSON.stringify(last), attempt.started_at]);
       if (!saved.rows.length) throw fail('superseded_attempt');
       for (const album of albums) await client.query(ALBUM_SQL, [album.album_id, JSON.stringify(album.metadata), album.fingerprint, album.verified_at]);
-      if (verified) {
-        const currentAlbums = await client.query('SELECT album_id, fingerprint FROM wrestling_photo_album_metadata WHERE album_id = ANY($1::text[])', [ids]);
+      if (verified || last.known) {
+        const evidenceIds = (verified || last.known).albums.map(album => album.album_id);
+        const currentAlbums = await client.query('SELECT album_id, fingerprint FROM wrestling_photo_album_metadata WHERE album_id = ANY($1::text[])', [evidenceIds]);
         const fingerprints = new Map(currentAlbums.rows.map(album => [album.album_id, album.fingerprint]));
-        if (ids.some(id => fingerprints.get(id) !== byId.get(id).fingerprint)) throw fail('album_changed_before_publication');
+        if (evidenceIds.some(id => fingerprints.get(id) !== byId.get(id).fingerprint)) throw fail('album_changed_before_publication');
       }
       await client.query('COMMIT');
       committed = true;
@@ -178,8 +208,11 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
     let persisted;
     try { persisted = (await retryDatabaseRead(() => db.query('SELECT * FROM wrestling_person_photo_counts WHERE person_id = $1', [person.id]))).rows[0]; }
     catch (error) { throw publicationError || error; }
-    if (persisted?.last_attempt?.id !== attempt.id || hash(persisted.verified) !== hash(verified || persisted.verified)) throw fail('publication_readback_failed');
+    if (persisted?.last_attempt?.id !== attempt.id || hash(persisted.verified) !== hash(verified || persisted.verified)
+      || (last.known && hash(persisted.last_attempt.known) !== hash(last.known))) throw fail('publication_readback_failed');
     return { status: last.status, verified_count: verified?.photo_count ?? null, verified_at: verified?.verified_at ?? null,
+      known_count: last.known?.photo_count ?? null, known_count_at: last.known?.calculated_at ?? null,
+      known_coverage: last.known?.coverage ?? null,
       last_known_good_count: persisted.verified?.photo_count ?? null, albums_persisted: albums.length };
   }
   return { read, readAlbum, readSource, readSources, publish, newAttempt, recordFailure, saveAlbum, invalidate };

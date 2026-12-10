@@ -36,7 +36,7 @@ function fixture() {
       if (old && (Date.parse(old.attempt_started_at) > Date.parse(started)
         || old.last_attempt.id === last.id && old.last_attempt.status === 'complete' && last.status !== 'complete')) return { rows: [] };
       const row = { person_id: id, verified: verifiedJson ? JSON.parse(verifiedJson) : old?.verified || null,
-        last_attempt: last, attempt_started_at: started };
+        last_attempt: { ...last, ...(!Object.hasOwn(last, 'known') && old?.last_attempt?.known ? { known: old.last_attempt.known } : {}) }, attempt_started_at: started };
       data.people[id] = row;
       return { rows: [clone(row)] };
     }
@@ -106,6 +106,67 @@ test('complete empty album yields a durable verified zero', async () => {
   const f = fixture(); await f.publish(0, new Map([['A', photos([])]]));
   const row = (await f.store().read([person])).get(61);
   assert.equal(row.count, 0); assert.equal(row.status, 'complete');
+});
+
+test('B5.2n partial evidence survives restart and counts only complete individual-matched ImageKeys', async () => {
+  const f = fixture();
+  const incomplete = photos([['NotComplete', 'Alec Price']]); incomplete.aggregation.complete = false;
+  const result = await f.publish(null, new Map([
+    ['A', photos([['i-Key1', ' Alec  Price '], ['Key2', 'THE PRIZE CITY OG'], ['Team', 'Bustah and the Brain']])],
+    ['B', photos([['Key1', 'Alec Price'], ['Comma', 'Alec Price, Other Person']])], ['C', incomplete]
+  ]), { person_id: 61, status: 'partial', complete: false, album_ids: ['A', 'B', 'C'],
+    missing_archive_metadata: 50, unresolved_albums: 50, provider_failures: 0 });
+  assert.equal(result.known_count, 2); assert.equal(result.verified_count, null);
+  assert.equal(f.data.people[61].verified, null); assert.equal(Object.keys(f.data.albums).length, 2);
+  f.now += 600001;
+  const row = (await f.store().read([person])).get(61);
+  assert.equal(row.status, 'partial'); assert.equal(row.source, 'postgres_partial');
+  assert.equal(row.knownCount, 2); assert.equal(row.count, 2); assert.equal(row.verifiedCount, null);
+  assert.equal(row.complete, false); assert.equal(row.verifiedAt, null);
+  assert.equal(row.knownCoverage.complete_album_count, 2); assert.equal(row.knownCoverage.missing_archive_metadata, 50);
+  assert.equal(row.lastAttemptReason, 'missing_archive_metadata');
+});
+
+test('B5.2n incomplete zero stays unverified and partial publication is atomic', async () => {
+  const f = fixture();
+  const partial = { person_id: 61, status: 'partial', complete: false, album_ids: ['A'], provider_failures: 1 };
+  await f.publish(null, new Map([['A', photos([['Team', 'Bustah and the Brain']])]]), partial);
+  const row = (await f.store().read([person])).get(61);
+  assert.equal(row.knownCount, 0); assert.equal(row.verifiedCount, null); assert.equal(row.complete, false);
+  assert.equal(row.lastAttemptReason, 'provider_failure');
+  const original = clone(f.data);
+  f.now++; f.fail = ALBUM_SQL;
+  await assert.rejects(f.publish(null, new Map([['A', photos([['New', 'Alec Price']])]]), partial));
+  assert.deepEqual(f.data, original); assert.equal(f.active, 0);
+});
+
+test('B5.2n partial refresh and subsequent failure preserve last-known-good verified and known snapshots separately', async () => {
+  const f = fixture(); await f.publish(); const verified = clone(f.data.people[61].verified);
+  f.now++;
+  await f.publish(null, new Map([['A', photos([['Key1', 'Alec Price'], ['Key2', 'Alec Price']])]]),
+    { person_id: 61, complete: false, status: 'partial', album_ids: ['A'] });
+  const known = clone(f.data.people[61].last_attempt.known);
+  f.now++; await f.store().recordFailure(61, f.store().newAttempt());
+  assert.deepEqual(f.data.people[61].verified, verified);
+  assert.deepEqual(f.data.people[61].last_attempt.known, known);
+  const row = (await f.store().read([person])).get(61);
+  assert.equal(row.count, 1); assert.equal(row.verifiedCount, 1); assert.equal(row.knownCount, 2);
+  assert.equal(row.status, 'stale'); assert.equal(row.knownStatus, 'partial'); assert.equal(row.lastAttemptStatus, 'failed');
+});
+
+test('B5.2n metadata/identity changes invalidate known totals, and explicit publication recovers', async () => {
+  for (const change of [f => { f.source.aliases = ['new']; }, f => { f.source.relationship_fingerprint = 'new'; },
+    f => { f.data.albums.A.fingerprint = 'new'; }]) {
+    const f = fixture();
+    await f.publish(null, new Map([['A', photos([['Key1', 'Alec Price']])]]),
+      { person_id: 61, complete: false, status: 'partial', album_ids: ['A'] });
+    change(f);
+    const old = (await f.store().read([f.source])).get(61);
+    assert.equal(old.knownCount, null); assert.equal(old.status, 'unavailable');
+    f.now++;
+    await f.store().publish(f.source, f.store().newAttempt(), complete(1), new Map([['A', photos([['Key1', 'Alec Price']])]]));
+    assert.equal((await f.store().read([f.source])).get(61).status, 'complete');
+  }
 });
 
 test('incomplete attempt has no confirmed zero; failed refresh preserves last-known-good count and timestamp', async () => {
@@ -206,6 +267,26 @@ test('actual public adapter/serializer use IDs, retain event/match totals, and d
   assert.equal(failed.meta.get(61).source, 'none'); assert.equal(failed.meta.get(61).status, 'unavailable');
   assert.doesNotMatch(fn('handleWrestlingPeopleDbRequest'), /await buildWrestlingPeoplePagePhotoAggregation/);
   assert.match(fn('handleWrestlingPeopleDbRequest'), /await buildWrestlingPeoplePersistentPhotoAggregation/);
+});
+
+test('B5.2n public list/team/dossier projections share known totals without provider calls or writes', async () => {
+  const f = fixture();
+  await f.publish(null, new Map([['A', photos([['Key1', 'Alec Price']])]]),
+    { person_id: 61, complete: false, status: 'partial', album_ids: ['A'], missing_archive_metadata: 50 });
+  const ctx = vm.createContext({ Map, getWrestlingPeoplePhotoStore: () => f.store(),
+    normalizeWrestlingPersonExactMatchKey: value => value.toLowerCase(), toIntegerCount: value => Number(value) || 0 });
+  vm.runInContext(fn('buildWrestlingPeoplePersistentPhotoAggregation') + '\n' + fn('buildWrestlingPersonDbApiItem'), ctx);
+  f.calls = [];
+  const outputs = [];
+  for (const rows of [[person, { ...person, id: 99 }], [person], [{ ...person }]]) {
+    const result = await ctx.buildWrestlingPeoplePersistentPhotoAggregation(rows);
+    outputs.push(ctx.buildWrestlingPersonDbApiItem(rows[0], new Map([['alec price', { event_count: 19, match_count: 25 }]]), result.counts, result.meta));
+  }
+  assert.deepEqual(outputs[0], outputs[1]); assert.deepEqual(outputs[1], outputs[2]);
+  assert.equal(outputs[0].photo_count_known, 1); assert.equal(outputs[0].photo_count_verified_total, null);
+  assert.equal(outputs[0].photo_count_complete, false); assert.equal(outputs[0].photo_count_source, 'postgres_partial');
+  assert.equal(outputs[0].event_count, 19); assert.equal(outputs[0].match_count, 25);
+  assert.ok(f.calls.every(sql => sql.startsWith('SELECT')));
 });
 
 test('actual album aggregation helper reuses durable metadata after restart with zero provider requests', async () => {

@@ -485,6 +485,23 @@ test('B5.2j refresh operation enforces the no-progress circuit breaker through t
   f.assertPreserved();
 });
 
+test('B5.2n empty candidate cursors make no provider requests and recover after metadata is supplied', async () => {
+  const paths = [];
+  const f = refreshResolutionHarness(endpoint => endpoint.includes('!images') ? page([image('Known')])
+    : { Response: { Album: [{ AlbumKey: 'NewAlbum', path: paths[0] }] } }, paths);
+  const first = f.restart(), incomplete = await first.step();
+  assert.equal(first.calls.length, 0); assert.equal(incomplete.status, 'partial');
+  assert.equal(incomplete.resolution_diagnostics.missing_archive_metadata, 1);
+  assert.equal(incomplete.people[0].reason, 'missing_archive_metadata');
+  assert.equal(Object.values(f.saved().data.resolution_progress)[0].candidate_count, 0);
+  await first.step(); assert.equal(first.calls.length, 0);
+  paths.push('Wrestling/Limitless/110825/Match-1');
+  const resumed = f.restart(), complete = await resumed.step({ retry_failed: true });
+  assert.equal(complete.status, 'complete'); assert.equal(complete.people[0].verified_count, 1);
+  assert.equal(complete.resolution_diagnostics.missing_archive_metadata, 0);
+  assert.equal(resumed.calls.length, 2); f.assertPreserved();
+});
+
 test('B5.2e missing candidate 404 is a recorded miss, not a provider failure, and is not repeated', async () => {
   const f = resolutionHarness(() => ({ httpStatus: 404 }));
   assert.equal((await f.resolve()).source, 'candidates_exhausted');

@@ -262,7 +262,7 @@ test('isolated PostgreSQL: B4 checkpoint recovery, shared reuse, fencing, invali
   }
 });
 
-test('isolated PostgreSQL: additive DDL, real JSONB, transactions, restart and stale preservation', {
+test('isolated PostgreSQL: B5.2n additive DDL, partial counts, real JSONB, restart and stale preservation', {
   skip: process.env.WRESTLING_PHOTO_TEST_MODE !== 'isolated-b3' ? 'Dedicated local test database is not configured.' : false
 }, async () => {
   const config = testConfig(process.env);
@@ -294,6 +294,20 @@ test('isolated PostgreSQL: additive DDL, real JSONB, transactions, restart and s
     Object.defineProperty(photos, 'aggregation', { value: { status: 'complete', complete: true, pages: 1,
       missing_identity: 0, missing_caption: 0, image_records: 2, verified_at: new Date(now).toISOString() } });
     const result = { person_id: 61, status: 'complete', complete: true, verified_count: 1, album_ids: ['A'] };
+    const shared = [{ image_key: 'A', caption: 'Alec Price' }, { image_key: 'Alias', caption: 'The Prize City OG' }];
+    Object.defineProperty(shared, 'aggregation', { value: { ...photos.aggregation } });
+    await store.publish(person, store.newAttempt(), { ...result, complete: false, status: 'partial',
+      verified_count: null, album_ids: ['A', 'B'], missing_archive_metadata: 50, unresolved_albums: 50 },
+    new Map([['A', photos], ['B', shared]]));
+    const partial = (await makeStore().read([person])).get(61);
+    assert.equal(partial.knownCount, 2); assert.equal(partial.verifiedCount, null);
+    assert.equal(partial.source, 'postgres_partial'); assert.equal(partial.complete, false);
+    assert.equal(partial.knownCoverage.missing_archive_metadata, 50);
+    now++;
+    await makeStore().recordFailure(61, store.newAttempt());
+    assert.equal((await makeStore().read([person])).get(61).knownCount, 2);
+    assert.equal((await db.query('SELECT verified FROM wrestling_person_photo_counts WHERE person_id = 61')).rows[0].verified, null);
+    now++;
     await store.publish(person, store.newAttempt(), result, new Map([['A', photos]]));
     const restarted = makeStore();
     assert.equal((await restarted.read([person])).get(61).count, 1);
@@ -303,6 +317,7 @@ test('isolated PostgreSQL: additive DDL, real JSONB, transactions, restart and s
     await restarted.recordFailure(61, restarted.newAttempt());
     const stale = (await restarted.read([person])).get(61);
     assert.equal(stale.count, 1); assert.equal(stale.status, 'stale');
+    assert.equal(stale.knownCount, 1);
     assert.ok(stale.verifiedAt);
     now += 1000;
     const empty = [];
@@ -310,8 +325,20 @@ test('isolated PostgreSQL: additive DDL, real JSONB, transactions, restart and s
     await restarted.publish(person, restarted.newAttempt(), { ...result, verified_count: 0 }, new Map([['A', empty]]));
     assert.equal((await restarted.read([person])).get(61).count, 0);
     assert.equal((await restarted.read([person])).get(61).status, 'complete');
+    now++;
+    await restarted.publish(person, restarted.newAttempt(), { ...result, status: 'partial', complete: false, verified_count: null }, new Map([['A', empty]]));
+    const unknownZero = (await makeStore().read([person])).get(61);
+    assert.equal(unknownZero.knownCount, 0); assert.equal(unknownZero.complete, false);
+    assert.equal(unknownZero.verifiedCount, 0); // Preserved prior complete zero, not a new verification.
     await db.query("UPDATE wrestling_shows SET matches = '[{\"match_url\":\"changed\"}]' WHERE id = 1");
     assert.equal((await restarted.read([person])).get(61).status, 'stale');
+    assert.equal((await restarted.read([person])).get(61).knownCount, null);
+    now++;
+    const currentPerson = await restarted.readSource(61);
+    const refreshed = photos.map(photo => ({ ...photo }));
+    Object.defineProperty(refreshed, 'aggregation', { value: { ...photos.aggregation, verified_at: new Date(now).toISOString() } });
+    await restarted.publish(currentPerson, restarted.newAttempt(), result, new Map([['A', refreshed]]));
+    assert.equal((await makeStore().read([currentPerson])).get(61).status, 'complete');
   } finally {
     // Only the random schema created by this test in the identity-checked disposable database.
     if (created) await db.query(`DROP SCHEMA ${schema} CASCADE`);

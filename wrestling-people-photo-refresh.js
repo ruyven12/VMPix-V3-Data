@@ -72,7 +72,9 @@ function report(row) {
   const cursors = Object.values(data.resolution_progress || {});
   const people = Object.entries(data.people).map(([person_id, value]) => ({ person_id: Number(person_id),
     status: value.status, attempts: value.attempts, verified_count: value.verified_count ?? null,
-    last_known_good_count: value.last_known_good_count ?? null, reason: value.reason || '', coverage: value.coverage || null }));
+    last_known_good_count: value.last_known_good_count ?? null, known_count: value.known_count ?? null,
+    known_count_at: value.known_count_at ?? null, known_coverage: value.known_coverage || null,
+    reason: value.reason || '', coverage: value.coverage || null }));
   return { operation_id: row.operation_id, status: row.status, created_at: row.created_at,
     resumable: !data.expired && ['pending', 'running', 'paused', 'partial', 'failed'].includes(row.status),
     updated_at: row.updated_at, last_progress_at: data.last_progress_at || row.created_at,
@@ -83,6 +85,7 @@ function report(row) {
       image_records_checkpointed: Object.values(data.albums).reduce((sum, album) => sum + album.image_records, 0),
       ...data.counters, counters_checkpointed: true }, people, warnings: data.warnings || [],
     resolution_diagnostics: { stop_reason: data.stop_reason || '',
+      missing_archive_metadata: cursors.filter(value => value.candidate_count === 0).length,
       cursors: cursors.length, candidate_attempts: cursors.reduce((sum, value) => sum + (value.attempts || []).length, 0),
       samples: cursors.flatMap(value => (value.attempts || []).map(attempt => ({
         show_id: value.show_id, candidate_index: attempt.index, path: attempt.path,
@@ -200,7 +203,7 @@ function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs
             gate.assertOwned();
             const progress = {
               state: null,
-              initialize: async signature => {
+              initialize: async (signature, details = {}) => {
                 if (!data.resolution_progress[key] || data.resolution_progress[key].signature !== signature) {
                   if (!data.resolution_progress[key] && Object.keys(data.resolution_progress).length >= 5000) {
                     budget.stop_reason = 'resolution_checkpoint_limit'; throw fail('resolution_checkpoint_limit');
@@ -208,6 +211,10 @@ function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs
                   data.resolution_progress[key] = { signature, show_id: showId, next_index: 0, attempts: [] };
                 }
                 progress.state = data.resolution_progress[key];
+                if (Number.isInteger(details.candidate_count) && details.candidate_count >= 0 && details.candidate_count <= 140) {
+                  progress.state.candidate_count = details.candidate_count;
+                  progress.state.reason = details.candidate_count ? '' : 'missing_archive_metadata';
+                }
               },
               record: async (index, entry, advance) => {
                 gate.assertOwned();
@@ -275,7 +282,11 @@ function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs
             if (outcome.stop_reason) progress.status = 'partial';
             progress.verified_count = publication.verified_count;
             progress.last_known_good_count = publication.last_known_good_count;
-            progress.reason = outcome.stop_reason || (capped ? 'request_limit' : publication.status === 'complete' ? '' : 'incomplete_album_coverage');
+            progress.known_count = publication.known_count ?? null;
+            progress.known_count_at = publication.known_count_at ?? null;
+            progress.known_coverage = publication.known_coverage || null;
+            progress.reason = outcome.stop_reason || (capped ? 'request_limit' : publication.status === 'complete' ? ''
+              : outcome.result?.missing_archive_metadata > 0 ? 'missing_archive_metadata' : 'incomplete_album_coverage');
             progress.coverage = outcome.coverage || null;
           } catch (_) {
             gate.assertOwned();

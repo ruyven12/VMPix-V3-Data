@@ -7337,7 +7337,8 @@ async function resolveWrestlingPeopleAlbumCandidates(match, row, item, progress)
   const scope = wrestlingPeopleAggregationStorage.getStore();
   const candidates = getWrestlingPeopleResolutionCandidates(match, row, item);
   const signature = crypto.createHash('sha256').update(JSON.stringify(candidates)).digest('hex');
-  await progress.initialize(signature);
+  await progress.initialize(signature, { candidate_count: candidates.length });
+  if (!candidates.length) return { source: 'missing_archive_metadata' };
   for (let index = progress.state.next_index; index < candidates.length; index += 1) {
     assertWrestlingPeopleAggregationRunning(scope);
     const candidate = candidates[index];
@@ -8310,6 +8311,12 @@ function buildWrestlingPersonDbApiItem(row, appearanceCounts = new Map(), photoC
       item.photo_count_complete = meta.complete === true;
       item.photo_count_last_attempt_status = meta.lastAttemptStatus;
       item.photo_count_coverage = meta.coverage || null;
+      item.photo_count_verified_total = meta.verifiedCount ?? null;
+      item.photo_count_known = meta.knownCount ?? null;
+      item.photo_count_known_at = meta.knownAt ?? null;
+      item.photo_count_known_status = meta.knownStatus || 'unavailable';
+      item.photo_count_known_coverage = meta.knownCoverage || null;
+      item.photo_count_last_attempt_reason = meta.lastAttemptReason || '';
     }
   }
 
@@ -9967,6 +9974,7 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
     unique_albums_resolved: 0,
     caption_photo_match_count: 0,
     unresolved_albums: 0,
+    missing_archive_metadata: 0,
     complete_albums: 0,
     people: [],
     status: 'complete'
@@ -10104,6 +10112,7 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
     summary.albums_scanned += 1;
     if (!albumId) {
       summary.unresolved_albums += 1;
+      if (resolved?.source === 'missing_archive_metadata') summary.missing_archive_metadata += 1;
       applicableMatchers.forEach((matcher) => incompletePeople.add(matcher.personKey));
       if (resolved?.source === 'error') applicableMatchers.forEach((matcher) => failedPeople.add(matcher.personKey));
       return;
@@ -10181,6 +10190,8 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
       if (getWrestlingCaptionTokenKeys(photo.caption).some((token) => teamKeys.has(token))) teamPhotos.add(key);
     }));
     summary.people.push({ person_id: matcher.row.id, status, complete, verified_count: complete ? count : null,
+      missing_archive_metadata: summary.missing_archive_metadata, unresolved_albums: summary.unresolved_albums,
+      provider_failures: wrestlingPeopleAggregationStorage.getStore()?.failures || 0,
       observed_individual_count: observedCount,
       observed_team_only_count: [...teamPhotos].filter((key) => !photoSets.get(matcher.personKey)?.has(key)).length,
       image_records: imageRecords, duplicate_image_records: imageRecords - uniquePhotos.size,
@@ -25264,6 +25275,7 @@ async function prepareWrestlingPhotoRefreshPerson(person, hooks) {
         limited: scope.limit_reached === true, stop_reason: scope.stop_reason || '',
         coverage: { albums_considered: aggregation.summary.show_match_albums_considered,
           albums_resolved: aggregation.summary.unique_albums_resolved, unresolved_albums: aggregation.summary.unresolved_albums,
+          missing_archive_metadata: aggregation.summary.missing_archive_metadata,
           complete_albums: aggregation.summary.complete_albums } };
     } finally {
       // Do not release the operation gate while a page/checkpoint from this scope is still pending.
