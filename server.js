@@ -13,6 +13,7 @@ const importReporting = require('./import-reporting');
 const { createCalendar } = require('./todoist-calendar');
 const { createContactRouter } = require('./contact');
 const { createWrestlingPeoplePhotoStore } = require('./wrestling-people-photo-store');
+const { createWrestlingPeoplePhotoRefresh, withWrestlingPhotoRefreshGate } = require('./wrestling-people-photo-refresh');
 const { createMusicVenuePhotoCensus } = require('./music-venue-photo-census');
 const { createMusicPeopleRelationshipStore, readSource: readMusicPeopleRelationshipSource,
   describeRelationships: describeMusicPeopleRelationships, matchesIdentity: musicPeopleRelationshipsMatchIdentity } = require('./music-people-relationship-store');
@@ -97,6 +98,7 @@ const wrestlingPeopleTraceStorage = new AsyncLocalStorage();
 const wrestlingPeopleAggregationStorage = new AsyncLocalStorage();
 let wrestlingPeoplePhotoStore;
 const wrestlingPeoplePhotoRefreshes = new Set();
+let wrestlingPeoplePhotoRefreshCoordinator;
 
 function getWrestlingPeoplePhotoStore() {
   if (!wrestlingPeoplePhotoStore) wrestlingPeoplePhotoStore = createWrestlingPeoplePhotoStore({
@@ -682,6 +684,18 @@ app.use('/api/admin/music/venue-photo-census/batches', v3AdminAuthRouter.censusB
   }
 }, (error, req, res, next) => res.status(400).json({ ok: false, error: 'invalid_batch_request' }));
 
+// Reuse the explicit-origin, header-only batch policy; planning/status never update sessions.
+app.use('/api/admin/wrestling/people/photo-count/operations', v3AdminAuthRouter.censusBatchCors,
+  async (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    const bearer = /^Bearer\s+(.+)$/i.exec(String(req.get('authorization') || ''))?.[1];
+    if ([req.get('x-admin-token'), bearer].filter(Boolean).some(token => adminTokenMatches(token, getConfiguredAdminSecrets()))) return next();
+    const authorized = await v3AdminAuthRouter.authorizeSession(req, res, { readOnly: true });
+    if (authorized === true) return next();
+    if (authorized === null) return res.status(401).json({ ok: false, error: 'admin_auth_required' });
+  }, express.json({ limit: '16kb' }), handleWrestlingPeoplePhotoRefreshOperation,
+  (error, req, res, next) => res.status(400).json({ ok: false, error: 'invalid_refresh_request' }));
+
 app.use('/api/v3/admin/auth', v3AdminAuthRouter);
 app.use((req, res, next) => {
   const protectedPath = String(req.path || '').toLowerCase().replace(/\/+$/, '') || '/';
@@ -831,6 +845,7 @@ async function fetchSmugJson(endpoint, options = {}) {
   }
 
   const aggregationScope = wrestlingPeopleAggregationStorage.getStore();
+  const requestSignal = options.signal || aggregationScope?.signal;
   const requestedRetries = Number.isInteger(options.retries) ? Math.max(0, options.retries) : SMUG_REQUEST_RETRIES;
   const retries = aggregationScope ? Math.min(requestedRetries, aggregationScope.limits.retries_per_request) : requestedRetries;
   const retryDelayMs = Number.isInteger(options.retryDelayMs) ? Math.max(0, options.retryDelayMs) : SMUG_RETRY_DELAY_MS;
@@ -840,7 +855,8 @@ async function fetchSmugJson(endpoint, options = {}) {
   let lastError;
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    if (options.signal?.aborted) throw Object.assign(new Error('provider_request_cancelled'), { name: 'AbortError' });
+    aggregationScope?.assertOwned?.();
+    if (requestSignal?.aborted) throw Object.assign(new Error('provider_request_cancelled'), { name: 'AbortError' });
     consumeWrestlingPeopleAggregationRequest(aggregationScope, isImagePageRequest, attempt);
     if (peopleTrace) {
       peopleTrace.increment('smugmug_request_attempts');
@@ -856,7 +872,7 @@ async function fetchSmugJson(endpoint, options = {}) {
           Accept: 'application/json',
           'User-Agent': SMUG_USER_AGENT
         },
-        ...(options.signal ? { signal: options.signal, redirect: 'error' } : {})
+        ...(requestSignal ? { signal: requestSignal, redirect: 'error' } : {})
       });
     } catch (err) {
       if (aggregationScope) aggregationScope.failures += 1;
@@ -7084,6 +7100,8 @@ function getCachedSmugWrestlingAlbumId(sourceUrl) {
   const key = String(sourceUrl || '').trim();
   const hit = key ? smugWrestlingAlbumIdCache.get(key) : null;
   if (!hit) return null;
+  const resolutionSince = wrestlingPeopleAggregationStorage.getStore()?.resolutionSince;
+  if (resolutionSince && hit.fetchedAt < Date.parse(resolutionSince)) return null;
   if (Date.now() - hit.fetchedAt > SMUG_WRESTLING_MATCH_PHOTOS_CACHE_TTL_MS) {
     smugWrestlingAlbumIdCache.delete(key);
     return null;
@@ -7106,6 +7124,8 @@ function getCachedSmugWrestlingFolderAlbums(parentPath) {
   const key = `${SMUG_WRESTLING_MATCH_PHOTOS_CACHE_VERSION}:folder:${String(parentPath || '').trim()}`;
   const hit = parentPath ? smugWrestlingFolderAlbumsCache.get(key) : null;
   if (!hit) return null;
+  const resolutionSince = wrestlingPeopleAggregationStorage.getStore()?.resolutionSince;
+  if (resolutionSince && hit.fetchedAt < Date.parse(resolutionSince)) return null;
   if (Date.now() - hit.fetchedAt > SMUG_WRESTLING_MATCH_PHOTOS_CACHE_TTL_MS) {
     smugWrestlingFolderAlbumsCache.delete(key);
     return null;
@@ -8938,14 +8958,23 @@ async function fetchWrestlingPeoplePhotoAggregationAlbumPhotos(albumId) {
   const scope = wrestlingPeopleAggregationStorage.getStore();
   if (!scope) return wrestlingPeopleAggregationStorage.run(createWrestlingPeopleAggregationScope(), () => fetchWrestlingPeoplePhotoAggregationAlbumPhotos(albumId));
   if (scope.albumResults.has(cleanAlbumId)) return scope.albumResults.get(cleanAlbumId);
+  // Explicit batches use durable freshness boundaries, not process-local gallery caches.
+  if (scope.readAlbum) {
+    scope.assertOwned();
+    const stored = await scope.readAlbum(cleanAlbumId);
+    if (stored) {
+      scope.albumResults.set(cleanAlbumId, Promise.resolve(stored));
+      return stored;
+    }
+  }
   // Gallery samples have no completeness certificate. Only reuse this fully enumerated metadata cache.
   const cached = getCachedWrestlingPeoplePhotoAggregationAlbumPhotos(cleanAlbumId);
-  if (cached && !scope.forceAlbumRefresh && (!scope.store || (Number.isFinite(Date.parse(cached.aggregation?.verified_at))
+  if (cached && !scope.readAlbum && !scope.forceAlbumRefresh && (!scope.store || (Number.isFinite(Date.parse(cached.aggregation?.verified_at))
     && Date.now() - Date.parse(cached.aggregation.verified_at) <= WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS))) {
     scope.albumResults.set(cleanAlbumId, Promise.resolve(cached));
     return cached;
   }
-  if (scope.store && !scope.forceAlbumRefresh) {
+  if (scope.store && !scope.readAlbum && !scope.forceAlbumRefresh) {
     const stored = await scope.store.readAlbum(cleanAlbumId);
     if (stored) {
       setCachedWrestlingPeoplePhotoAggregationAlbumPhotos(cleanAlbumId, stored);
@@ -9014,6 +9043,7 @@ async function fetchWrestlingPeoplePhotoAggregationAlbumPhotos(albumId) {
           coverage.status = coverage.complete ? 'complete' : 'partial';
           coverage.reason = coverage.complete ? '' : 'image_identity_or_caption_metadata_missing';
           if (coverage.complete) coverage.verified_at = new Date().toISOString();
+          if (coverage.complete && scope.albumComplete) await scope.albumComplete(cleanAlbumId, photos);
           if (coverage.complete) setCachedWrestlingPeoplePhotoAggregationAlbumPhotos(cleanAlbumId, photos);
           return photos;
         }
@@ -9023,6 +9053,7 @@ async function fetchWrestlingPeoplePhotoAggregationAlbumPhotos(albumId) {
       coverage.status = 'partial';
       coverage.reason = 'album_page_limit';
     } catch (err) {
+      coverage.complete = false;
       coverage.status = coverage.pages ? 'partial' : 'failed';
       coverage.reason = /^[a-z_]+$/.test(err.code || '') ? err.code
         : err.code === 'AGGREGATION_REQUEST_LIMIT' ? 'provider_request_limit' : 'provider_request_failed';
@@ -9907,8 +9938,13 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
     const resolutionStartedAt = peopleTrace && peopleTrace.startAggregateCall('smugmug_album_resolution');
     let resolved;
     try {
-      resolved = wrestlingPeopleAggregationStorage.getStore()?.limit_reached
-        ? { source: 'request_limit' } : await resolveSmugWrestlingMatchAlbum(match, row, item);
+      const scope = wrestlingPeopleAggregationStorage.getStore();
+      const resolve = () => resolveSmugWrestlingMatchAlbum(match, row, item);
+      if (scope?.resolve) {
+        const key = crypto.createHash('sha256').update(JSON.stringify([row.id, row.show_id, row.show_key,
+          row.promotion, row.date, row.show_date, match])).digest('hex');
+        resolved = await scope.resolve(key, () => scope.limit_reached ? { source: 'request_limit' } : resolve(), row.show_id);
+      } else resolved = scope?.limit_reached ? { source: 'request_limit' } : await resolve();
     } catch (_) {
       resolved = { source: 'error' };
     } finally {
@@ -10349,9 +10385,19 @@ async function buildWrestlingPeoplePhotoAggregationDiagnosticResponse(query = {}
 
 async function handleWrestlingPeoplePhotoAggregationDiagnosticRequest(req, res) {
   try {
-    const response = await buildWrestlingPeoplePhotoAggregationDiagnosticResponse(req.query || {});
+    const response = await withWrestlingPhotoRefreshGate(dbPool, async gate => {
+      await assertNoWrestlingPhotoRefreshOperation(gate.db);
+      const scope = createWrestlingPeopleAggregationScope();
+      Object.assign(scope, { store: createWrestlingPeoplePhotoStore({ db: gate.db,
+        maxAgeMs: WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS }), signal: gate.signal, assertOwned: gate.assertOwned });
+      const result = await wrestlingPeopleAggregationStorage.run(scope, () => buildWrestlingPeoplePhotoAggregationDiagnosticResponse(req.query || {}));
+      result.provider_workload = { limits: scope.limits, provider_requests: scope.provider_requests,
+        page_requests: scope.page_requests, retries: scope.retries, failures: scope.failures };
+      return result;
+    });
     return res.status(response.ok === false ? 400 : 200).json(response);
   } catch (err) {
+    if (['refresh_active', 'operation_active'].includes(err.code)) return res.status(409).json({ ok: false, error: err.code });
     const requestedPerson = String(req && req.query && req.query.person || '').trim();
     return res.status(500).json(buildAdminError(WRESTLING_PEOPLE_PHOTO_AGGREGATION_DIAGNOSTIC_ROUTE, err, {
       source: 'postgres+smugmug',
@@ -25007,6 +25053,115 @@ app.get('/api/admin/diagnostics/wrestling', async (req, res) => {
   }
 });
 
+async function selectWrestlingPhotoRefreshPeople(db, options) {
+  const people = (await db.query('SELECT id, name, aliases, teams FROM wrestling_people ORDER BY id LIMIT 501')).rows;
+  if (people.length > 500) throw Object.assign(new Error('selection_limit'), { code: 'selection_limit', status: 400 });
+  const warnings = ['Show relationship changes use the existing conservative fingerprint; unrelated changes can mark stored counts stale.',
+    'Provider changes have no webhook. Use an explicit album refresh or force_refresh for selected people/shows.'];
+  const selectedIds = new Set(options.person_ids);
+  const selectedShows = new Set(options.show_ids);
+  if (options.album_ids.length) {
+    const prior = await db.query(`SELECT person_id FROM wrestling_person_photo_counts
+      WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(verified->'albums', '[]'::jsonb)) a
+        WHERE a->>'album_id' = ANY($1::text[]))`, [options.album_ids]);
+    prior.rows.forEach(row => selectedIds.add(Number(row.person_id)));
+    const known = await db.query(`SELECT DISTINCT r.value->>'show_id' AS show_id
+      FROM wrestling_photo_refresh_operations o CROSS JOIN LATERAL jsonb_each(o.data->'resolutions') r
+      WHERE r.value->>'albumId' = ANY($1::text[]) LIMIT 501`, [options.album_ids]);
+    if (known.rows.length > 500) throw Object.assign(new Error('selection_limit'), { code: 'selection_limit', status: 400 });
+    known.rows.forEach(row => { if (Number(row.show_id) > 0) selectedShows.add(Number(row.show_id)); });
+  }
+  if (selectedShows.size || options.album_ids.length) {
+    const shows = (await db.query('SELECT show_id, matches FROM wrestling_shows ORDER BY id LIMIT 1001')).rows;
+    if (shows.length > 1000) throw Object.assign(new Error('selection_limit'), { code: 'selection_limit', status: 400 });
+    const targetShows = shows.filter(show => selectedShows.has(Number(show.show_id)) ||
+      (Array.isArray(show.matches) && show.matches.some(match =>
+        getWrestlingMatchAlbumSourceValues(match).some(value => options.album_ids.includes(String(value)) ||
+          options.album_ids.includes(extractSmugAlbumKeyFromUrl(String(value)))))));
+    people.forEach(person => {
+      const entries = buildWrestlingPeoplePhotoAggregationLookupEntries(person.name, [person]);
+      if (targetShows.some(show => Array.isArray(show.matches) && show.matches.some(match =>
+        doesWrestlingPeoplePhotoAggregationMatchRowMatchLookupEntries({ match }, entries)))) selectedIds.add(Number(person.id));
+    });
+  }
+  const targeted = options.person_ids.length || options.show_ids.length || options.album_ids.length;
+  const selected = targeted ? people.filter(person => selectedIds.has(Number(person.id))) : people;
+  if (targeted && !selected.length) throw Object.assign(new Error('selection_unresolved'), { code: 'selection_unresolved', status: 400 });
+  if (options.person_ids.some(id => !people.some(person => Number(person.id) === id))) {
+    throw Object.assign(new Error('person_not_found'), { code: 'person_not_found', status: 404 });
+  }
+  return { people: selected, warnings };
+}
+
+async function assertNoWrestlingPhotoRefreshOperation(db) {
+  if ((await db.query("SELECT operation_id FROM wrestling_photo_refresh_operations WHERE status IN ('pending','running','paused') LIMIT 1")).rows.length) {
+    throw Object.assign(new Error('operation_active'), { code: 'operation_active', status: 409 });
+  }
+}
+
+async function prepareWrestlingPhotoRefreshPerson(person, hooks) {
+  // One shared budget spans every person in this step. Album evidence remains shared in PostgreSQL.
+  const scope = Object.assign(hooks.budget, {
+    limits: createWrestlingPeopleAggregationScope().limits, albumResults: new Map(),
+    readAlbum: hooks.readAlbum, albumComplete: hooks.albumComplete, resolve: hooks.resolve,
+    signal: hooks.signal, assertOwned: hooks.assertOwned, resolutionSince: hooks.resolutionSince
+  });
+  return wrestlingPeopleAggregationStorage.run(scope, async () => {
+    try {
+      const aggregation = await buildWrestlingPeoplePagePhotoAggregation([person], { forcePreparation: true });
+      hooks.assertOwned();
+      const albums = new Map();
+      for (const [id, pending] of scope.albumResults) albums.set(id, await pending);
+      return { result: aggregation.summary.people.find(entry => Number(entry.person_id) === Number(person.id)) ||
+        { person_id: Number(person.id), status: 'unavailable', complete: false }, albums,
+        limited: scope.limit_reached === true,
+        coverage: { albums_considered: aggregation.summary.show_match_albums_considered,
+          albums_resolved: aggregation.summary.unique_albums_resolved, unresolved_albums: aggregation.summary.unresolved_albums,
+          complete_albums: aggregation.summary.complete_albums } };
+    } finally {
+      // Do not release the operation gate while a page/checkpoint from this scope is still pending.
+      await Promise.allSettled([...scope.albumResults.values()]);
+    }
+  });
+}
+
+function getWrestlingPeoplePhotoRefreshCoordinator() {
+  if (!wrestlingPeoplePhotoRefreshCoordinator) wrestlingPeoplePhotoRefreshCoordinator = createWrestlingPeoplePhotoRefresh({
+    db: dbPool, maxAgeMs: WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS,
+    selectPeople: selectWrestlingPhotoRefreshPeople, prepare: prepareWrestlingPhotoRefreshPerson
+  });
+  return wrestlingPeoplePhotoRefreshCoordinator;
+}
+
+async function handleWrestlingPeoplePhotoRefreshOperation(req, res) {
+  const controller = new AbortController();
+  const abort = () => { if (!res.writableEnded) controller.abort(); };
+  req.once('aborted', abort); res.once('close', abort);
+  try {
+    const service = getWrestlingPeoplePhotoRefreshCoordinator();
+    const path = String(req.path || '/').replace(/\/$/, '');
+    let result;
+    if (req.method === 'GET' && !path) result = { operations: await service.recent() };
+    else if (req.method === 'POST' && !path && (req.body?.action || 'plan') === 'plan') result = await service.plan(req.body || {});
+    else if (req.method === 'POST' && !path && req.body?.action === 'start') result = await service.start(req.body);
+    else {
+      const match = /^\/([a-f0-9-]+)(?:\/(step|cancel))?$/i.exec(path);
+      if (!match) return res.status(404).json({ ok: false, error: 'operation_route_not_found' });
+      if (req.method === 'GET' && !match[2]) result = await service.status(match[1]);
+      else if (req.method === 'POST' && match[2] === 'step') result = await service.step(match[1], req.body, { signal: controller.signal });
+      else if (req.method === 'POST' && match[2] === 'cancel') result = await service.cancel(match[1], req.body);
+      else return res.status(405).json({ ok: false, error: 'method_not_allowed' });
+    }
+    return res.json({ ok: true, ...result });
+  } catch (error) {
+    const safe = new Set(['invalid_operation_id', 'invalid_selection', 'selection_limit', 'selection_unresolved',
+      'person_not_found', 'confirmation_required', 'operation_not_found', 'operation_active', 'refresh_active',
+      'operation_selection_conflict', 'invalid_batch', 'refresh_interrupted']);
+    return res.status(safe.has(error.code) ? error.status || 409 : 503).json({ ok: false,
+      error: safe.has(error.code) ? error.code : 'photo_count_refresh_unavailable' });
+  } finally { req.removeListener('aborted', abort); res.removeListener('close', abort); }
+}
+
 app.get('/api/admin/diagnostics/wrestling/people/photo-aggregation', async (req, res) => {
   return handleWrestlingPeoplePhotoAggregationDiagnosticRequest(req, res);
 });
@@ -25024,30 +25179,44 @@ app.post('/api/admin/wrestling/people/:person_id/photo-count/refresh', express.j
   }
   if (wrestlingPeoplePhotoRefreshes.has(id)) return res.status(409).json({ ok: false, error: 'person_refresh_active' });
   wrestlingPeoplePhotoRefreshes.add(id);
-  const store = getWrestlingPeoplePhotoStore();
-  let attempt;
+  const controller = new AbortController();
+  const abort = () => { if (!res.writableEnded) controller.abort(); };
+  res.once('close', abort);
   try {
-    const person = await store.readSource(id);
-    if (!person) return res.status(404).json({ ok: false, error: 'person_not_found' });
-    await store.read([person]); // Verify additive tables exist before any provider work; never run DDL here.
-    attempt = store.newAttempt();
-    const scope = createWrestlingPeopleAggregationScope();
-    scope.store = store;
-    scope.forceAlbumRefresh = req.body.force_refresh === true;
-    const aggregation = await wrestlingPeopleAggregationStorage.run(scope, () =>
-      buildWrestlingPeoplePagePhotoAggregation([person], { forcePreparation: true }));
-    const result = aggregation.summary.people.find(entry => Number(entry.person_id) === id)
-      || { person_id: id, status: 'unavailable', complete: false };
-    const albums = new Map();
-    for (const [albumId, pending] of scope.albumResults) albums.set(albumId, await pending);
-    const publication = await store.publish(person, attempt, result, albums);
-    return res.json({ ok: publication.status === 'complete', person_id: id, ...publication,
-      provider_workload: { limits: scope.limits, provider_requests: scope.provider_requests,
-        page_requests: scope.page_requests, retries: scope.retries, failures: scope.failures } });
-  } catch (_) {
-    if (attempt) { try { await store.recordFailure(id, attempt); } catch (_) { /* Last-known-good rows remain untouched. */ } }
+    return await withWrestlingPhotoRefreshGate(dbPool, async gate => {
+      await assertNoWrestlingPhotoRefreshOperation(gate.db);
+      const store = createWrestlingPeoplePhotoStore({ db: gate.db, maxAgeMs: WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS });
+      let attempt;
+      try {
+        const person = await store.readSource(id);
+        if (!person) return res.status(404).json({ ok: false, error: 'person_not_found' });
+        await store.read([person]); // Verify additive tables exist before provider work; never run DDL here.
+        attempt = store.newAttempt();
+        const scope = createWrestlingPeopleAggregationScope();
+        scope.store = store;
+        scope.signal = gate.signal;
+        scope.assertOwned = gate.assertOwned;
+        scope.forceAlbumRefresh = req.body.force_refresh === true;
+        const aggregation = await wrestlingPeopleAggregationStorage.run(scope, () =>
+          buildWrestlingPeoplePagePhotoAggregation([person], { forcePreparation: true }));
+        const result = aggregation.summary.people.find(entry => Number(entry.person_id) === id)
+          || { person_id: id, status: 'unavailable', complete: false };
+        const albums = new Map();
+        for (const [albumId, pending] of scope.albumResults) albums.set(albumId, await pending);
+        gate.assertOwned();
+        const publication = await store.publish(person, attempt, result, albums);
+        return res.json({ ok: publication.status === 'complete', person_id: id, ...publication,
+          provider_workload: { limits: scope.limits, provider_requests: scope.provider_requests,
+            page_requests: scope.page_requests, retries: scope.retries, failures: scope.failures } });
+      } catch (error) {
+        if (attempt) { try { gate.assertOwned(); await store.recordFailure(id, attempt); } catch (_) { /* Preserve prior verification. */ } }
+        throw error;
+      }
+    }, { signal: controller.signal });
+  } catch (error) {
+    if (['refresh_active', 'operation_active'].includes(error.code)) return res.status(409).json({ ok: false, error: error.code });
     return res.status(503).json({ ok: false, error: 'photo_count_refresh_unavailable', person_id: id });
-  } finally { wrestlingPeoplePhotoRefreshes.delete(id); }
+  } finally { res.removeListener('close', abort); wrestlingPeoplePhotoRefreshes.delete(id); }
 });
 
 app.get('/api/music/bands/db', async (req, res) => {

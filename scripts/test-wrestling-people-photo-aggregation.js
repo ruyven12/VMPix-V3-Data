@@ -24,7 +24,7 @@ const matchRow = (album = 'A', show = 1) => ({ show_id: show, match: { album_id:
 function harness(provider = () => page([]), overrides = {}) {
   const calls = [];
   const ctx = vm.createContext({
-    Map, Set, Date, console, URL, encodeURIComponent, setTimeout,
+    Map, Set, Date, console, URL, encodeURIComponent, setTimeout, crypto: require('node:crypto'),
     wrestlingPeopleAggregationStorage: new AsyncLocalStorage(),
     wrestlingPeoplePhotoAggregationPersonCache: new Map(),
     wrestlingPeoplePhotoAggregationAlbumPhotosCache: new Map(),
@@ -65,12 +65,56 @@ function harness(provider = () => page([]), overrides = {}) {
     'setCachedWrestlingPeoplePhotoAggregationPersonCount', 'getCachedWrestlingPeoplePhotoAggregationAlbumPhotos',
     'setCachedWrestlingPeoplePhotoAggregationAlbumPhotos', 'fetchWrestlingPeoplePhotoAggregationAlbumPhotos',
     'addWrestlingPeoplePagePhotoAggregationMatch', 'buildWrestlingPeoplePagePhotoAggregation',
-    'buildWrestlingPeopleCachedPhotoAggregation', 'buildWrestlingPersonDbApiItem'
+    'buildWrestlingPeopleCachedPhotoAggregation', 'buildWrestlingPersonDbApiItem', 'prepareWrestlingPhotoRefreshPerson'
   ];
   vm.runInContext(names.map(functionSource).join('\n'), ctx);
   return { ctx, calls, album: (id = 'A') => ctx.fetchWrestlingPeoplePhotoAggregationAlbumPhotos(id),
     people: (rows = [person]) => ctx.buildWrestlingPeoplePagePhotoAggregation(rows) };
 }
+
+test('B4 adapter shares persisted albums, resolver checkpoints and request budget across people', async () => {
+  const f = harness(() => page([image('A')], 1));
+  const albums = new Map(), resolved = new Map();
+  let resolutionCalls = 0;
+  const hooks = { budget: { provider_requests: 0, page_requests: 0, retries: 0, failures: 0 }, assertOwned() {},
+    readAlbum: async id => albums.get(id) || null,
+    albumComplete: async (id, photos) => { albums.set(id, photos); },
+    resolve: async (key, resolve) => {
+      if (!resolved.has(key)) { resolutionCalls++; resolved.set(key, await resolve()); }
+      return resolved.get(key);
+    } };
+  const first = await f.ctx.prepareWrestlingPhotoRefreshPerson(person, hooks);
+  assert.equal(first.result.verified_count, 1); assert.equal(albums.size, 1);
+  f.ctx.wrestlingPeoplePhotoAggregationAlbumPhotosCache.clear();
+  const second = await f.ctx.prepareWrestlingPhotoRefreshPerson({ ...person, id: 62 }, hooks);
+  assert.equal(second.result.verified_count, 1); assert.equal(f.calls.length, 1);
+  assert.equal(hooks.budget.provider_requests, 1); assert.equal(resolutionCalls, 1);
+  hooks.budget.provider_requests = 100;
+  albums.clear();
+  const capped = await f.ctx.prepareWrestlingPhotoRefreshPerson(person, hooks);
+  assert.equal(capped.limited, true); assert.notEqual(capped.result.status, 'complete');
+  assert.equal(f.calls.length, 1);
+});
+
+test('B4 durable refresh boundary overrides warm metadata, and failed checkpoint is not complete', async () => {
+  const f = harness(() => page([image('A')], 1));
+  await f.album();
+  const scope = f.ctx.createWrestlingPeopleAggregationScope();
+  scope.readAlbum = async () => null; scope.assertOwned = () => {};
+  scope.albumComplete = async () => { throw Error('synthetic checkpoint failure'); };
+  const value = await f.ctx.wrestlingPeopleAggregationStorage.run(scope, () => f.album());
+  assert.equal(f.calls.length, 2); assert.equal(value.aggregation.status, 'partial');
+  assert.equal(value.aggregation.complete, false);
+});
+
+test('B4 abort signal forbids new provider calls', async () => {
+  const f = harness();
+  const controller = new AbortController(); controller.abort();
+  const scope = f.ctx.createWrestlingPeopleAggregationScope(); scope.signal = controller.signal;
+  const value = await f.ctx.wrestlingPeopleAggregationStorage.run(scope, () => f.album());
+  assert.equal(f.calls.length, 0); assert.equal(scope.provider_requests, 0);
+  assert.equal(value.aggregation.status, 'failed');
+});
 
 for (const total of [0, 200, 216, 235, 400]) {
   test(`complete enumeration: ${total} images, including exact page boundaries`, async () => {

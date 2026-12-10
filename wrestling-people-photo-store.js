@@ -13,6 +13,7 @@ const words = value => [...new Set((Array.isArray(value) ? value : []).map(norma
 const identity = person => hash([DEFINITION, Number(person.id), normalize(person.name), words(person.aliases), words(person.teams)]);
 const fail = code => Object.assign(new Error(code), { code });
 const validTime = value => value != null && Number.isFinite(Date.parse(value));
+const timestamp = value => value instanceof Date ? value.getTime() : Date.parse(value);
 
 // A conservative source fingerprint: changes anywhere in mapped show relationships mark counts stale.
 // Calculated by PostgreSQL, so public reads do not transfer or scan provider photo populations.
@@ -72,9 +73,18 @@ function project(row, requestedPerson, now, maxAgeMs) {
     warning: stale ? 'Last-known-good count; current relationship, album freshness, or refresh verification is incomplete.' : '' };
 }
 
-function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.now }) {
+function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.now, evidenceSince = null }) {
+  const acceptableAge = time => validTime(time) && timestamp(time) <= clock() &&
+    (clock() - timestamp(time) <= maxAgeMs || (validTime(evidenceSince) && timestamp(time) >= timestamp(evidenceSince)
+      && clock() - timestamp(evidenceSince) <= 86400000));
   async function readSource(id, client = db) {
     return (await client.query(SOURCE_SQL, [id])).rows[0] || null;
+  }
+  async function readSources(ids) {
+    if (!ids.length) return new Map();
+    const result = await db.query(`SELECT p.*, ${RELATIONSHIPS_SQL} AS relationship_fingerprint
+      FROM wrestling_people p WHERE id = ANY($1::int[])`, [ids]);
+    return new Map(result.rows.map(person => [Number(person.id), person]));
   }
   async function read(people) {
     if (!people.length) return new Map();
@@ -82,10 +92,10 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
     const rows = new Map(result.rows.map(row => [Number(row.person_id), row]));
     return new Map(people.map(person => [Number(person.id), project(rows.get(Number(person.id)), person, clock(), maxAgeMs)]));
   }
-  async function readAlbum(albumId) {
+  async function readAlbum(albumId, { since = null } = {}) {
     const row = (await retryDatabaseRead(() => db.query('SELECT * FROM wrestling_photo_album_metadata WHERE album_id = $1', [albumId]))).rows[0];
-    if (!row || row.metadata?.definition !== DEFINITION || !validTime(row.verified_at)
-      || clock() - Date.parse(row.verified_at) > maxAgeMs || Date.parse(row.verified_at) > clock()) return null;
+    if (!row || row.metadata?.definition !== DEFINITION || !acceptableAge(row.verified_at)
+      || (since && timestamp(row.verified_at) < timestamp(since))) return null;
     const photos = row.metadata.photos;
     if (!Array.isArray(photos)) return null;
     Object.defineProperty(photos, 'aggregation', { value: { ...row.metadata.coverage, verified_at: new Date(row.verified_at).toISOString() }, configurable: true });
@@ -95,6 +105,15 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
   }
   function newAttempt() {
     return { id: crypto.randomUUID(), started_at: new Date(clock()).toISOString() };
+  }
+  async function saveAlbum(albumId, photos) {
+    const album = albumRecord(albumId, photos);
+    await db.query(ALBUM_SQL, [album.album_id, JSON.stringify(album.metadata), album.fingerprint, album.verified_at]);
+    return { album_id: album.album_id, fingerprint: album.fingerprint, verified_at: album.verified_at,
+      pages: album.metadata.coverage.pages, image_records: album.metadata.coverage.image_records };
+  }
+  async function invalidate(personId, attempt) {
+    await db.query(ATTEMPT_SQL, [personId, null, JSON.stringify({ ...attempt, status: 'partial', reason: 'explicit_refresh_pending' }), attempt.started_at]);
   }
   async function recordFailure(personId, attempt, reason = 'refresh_failed') {
     const last = { ...attempt, status: 'failed', reason, finished_at: new Date(clock()).toISOString() };
@@ -121,8 +140,7 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
       if (!current || identity(current) !== identity(person) || current.relationship_fingerprint !== person.relationship_fingerprint) {
         last.status = 'partial'; last.reason = 'source_changed';
       } else if (result?.complete === true && result.status === 'complete' && Number(result.person_id) === Number(person.id)
-        && ids.length && ids.every(id => byId.has(id) && clock() - Date.parse(byId.get(id).verified_at) <= maxAgeMs
-          && Date.parse(byId.get(id).verified_at) <= clock())) {
+        && ids.length && ids.every(id => byId.has(id) && acceptableAge(byId.get(id).verified_at))) {
         const tokens = new Set([normalize(person.name), ...words(person.aliases)]);
         const matched = new Set();
         ids.forEach(id => byId.get(id).metadata.photos.forEach(photo => {
@@ -164,7 +182,7 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
     return { status: last.status, verified_count: verified?.photo_count ?? null, verified_at: verified?.verified_at ?? null,
       last_known_good_count: persisted.verified?.photo_count ?? null, albums_persisted: albums.length };
   }
-  return { read, readAlbum, readSource, publish, newAttempt, recordFailure };
+  return { read, readAlbum, readSource, readSources, publish, newAttempt, recordFailure, saveAlbum, invalidate };
 }
 
 module.exports = { createWrestlingPeoplePhotoStore, identity, albumRecord, project, DEFINITION,

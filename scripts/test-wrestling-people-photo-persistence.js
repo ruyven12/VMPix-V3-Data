@@ -84,6 +84,14 @@ test('verified totals and complete album metadata survive a new store instance',
   assert.equal(f.active, 0);
 });
 
+test('PostgreSQL Date timestamps preserve milliseconds at a forced-refresh checkpoint boundary', async () => {
+  const f = fixture(); await f.publish();
+  f.now += 1000;
+  f.data.albums.A.verified_at = new Date(NOW + 123);
+  assert.ok(await f.store().readAlbum('A', { since: new Date(NOW + 123).toISOString() }));
+  assert.equal(await f.store().readAlbum('A', { since: new Date(NOW + 124).toISOString() }), null);
+});
+
 test('global ImageKey dedup, aliases and team-only exclusion are independently verified before persistence', async () => {
   const f = fixture();
   await f.publish(2, new Map([
@@ -233,10 +241,14 @@ test('actual refresh handler requires explicit admin authentication and confirma
   const f = fixture(), base = f.store();
   const store = { ...base, publish: async (...args) => { publications++; return base.publish(...args); } };
   const storage = new AsyncLocalStorage();
-  const ctx = vm.createContext({ Number, Map, Set, String,
+  const ctx = vm.createContext({ Number, Map, Set, String, AbortController,
     app: { post: (_route, _parser, callback) => { handler = callback; } }, express: { json: () => null },
     getConfiguredAdminSecrets: () => ['synthetic'], adminTokenMatches: token => token === 'synthetic',
     wrestlingPeoplePhotoRefreshes: new Set(), getWrestlingPeoplePhotoStore: () => store,
+    dbPool: f.db, WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS: 600000,
+    createWrestlingPeoplePhotoStore: () => store,
+    assertNoWrestlingPhotoRefreshOperation: async () => {},
+    withWrestlingPhotoRefreshGate: async (_db, work) => work({ db: f.db, assertOwned() {}, signal: new AbortController().signal }),
     wrestlingPeopleAggregationStorage: storage,
     createWrestlingPeopleAggregationScope: () => ({ albumResults: new Map(), limits: {} }),
     buildWrestlingPeoplePagePhotoAggregation: async rows => {
@@ -248,7 +260,7 @@ test('actual refresh handler requires explicit admin authentication and confirma
   const start = server.indexOf("app.post('/api/admin/wrestling/people/:person_id/photo-count/refresh'");
   vm.runInContext(server.slice(start, server.indexOf('\n});', start) + 4), ctx);
   const req = { params: { person_id: '61' }, body: { confirm: true }, get: () => '', query: { admin_token: 'synthetic' } };
-  const res = { locals: {}, code: 200, status(n) { this.code = n; return this; }, json(value) { this.value = value; return this; } };
+  const res = { locals: {}, code: 200, once() {}, removeListener() {}, status(n) { this.code = n; return this; }, json(value) { this.value = value; return this; } };
   await handler(req, res); assert.equal(res.code, 401); assert.equal(publications, 0);
   req.get = header => header === 'x-admin-token' ? 'synthetic' : '';
   req.body.confirm = false; await handler(req, res); assert.equal(res.code, 400); assert.equal(publications, 0);

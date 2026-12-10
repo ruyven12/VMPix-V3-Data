@@ -582,6 +582,16 @@ CREATE TABLE IF NOT EXISTS wrestling_person_photo_counts (
       AND (verified->>'photo_count')::bigint >= 0) IS TRUE))
 );
 
+CREATE TABLE IF NOT EXISTS wrestling_photo_refresh_operations (
+    operation_id UUID PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('pending','running','paused','complete','partial','failed','cancelled')),
+    data JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS wrestling_photo_refresh_one_active
+    ON wrestling_photo_refresh_operations ((true)) WHERE status IN ('pending','running','paused');
+
 CREATE TABLE IF NOT EXISTS wrestling_venues (
     id SERIAL PRIMARY KEY,
     venue_id TEXT UNIQUE,
