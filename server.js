@@ -117,6 +117,7 @@ function createWrestlingPeopleAggregationScope() {
 
 function consumeWrestlingPeopleAggregationRequest(scope, isPage, attempt) {
   if (!scope) return;
+  assertWrestlingPeopleAggregationRunning(scope);
   if (scope.provider_requests >= scope.limits.provider_requests
     || (isPage && scope.page_requests >= scope.limits.page_requests)) {
     scope.limit_reached = true;
@@ -125,6 +126,22 @@ function consumeWrestlingPeopleAggregationRequest(scope, isPage, attempt) {
   scope.provider_requests += 1;
   if (isPage) scope.page_requests += 1;
   if (attempt > 0) scope.retries += 1;
+}
+
+function assertWrestlingPeopleAggregationRunning(scope) {
+  scope?.assertOwned?.();
+  if (scope?.signal?.aborted) throw Object.assign(new Error('provider_request_cancelled'), { code: 'AGGREGATION_STOPPED' });
+  if (scope?.stop_reason) throw Object.assign(new Error(scope.stop_reason), { code: 'AGGREGATION_STOPPED' });
+  if (scope?.limit_reached) throw Object.assign(new Error('Wrestling People aggregation request limit reached.'), { code: 'AGGREGATION_REQUEST_LIMIT' });
+}
+
+function recordWrestlingPeopleProviderFailure(scope, status) {
+  if (!scope?.resolution_reliability) return;
+  scope.consecutive_provider_errors = (scope.consecutive_provider_errors || 0) + 1;
+  if (scope.stop_reason) return;
+  if (status === 401 || status === 403) scope.stop_reason = 'provider_authentication_failed';
+  else if (status === 429) scope.stop_reason = 'provider_rate_limited';
+  else if (scope.consecutive_provider_errors >= 3) scope.stop_reason = 'provider_error_circuit_open';
 }
 
 function getWrestlingPeopleTracePoolState() {
@@ -875,7 +892,11 @@ async function fetchSmugJson(endpoint, options = {}) {
         ...(requestSignal ? { signal: requestSignal, redirect: 'error' } : {})
       });
     } catch (err) {
+      if (aggregationScope?.resolution_reliability && requestSignal?.aborted) {
+        throw Object.assign(new Error('provider_request_cancelled'), { code: 'AGGREGATION_STOPPED' });
+      }
       if (aggregationScope) aggregationScope.failures += 1;
+      recordWrestlingPeopleProviderFailure(aggregationScope, 0);
       if (peopleTrace) {
         peopleTrace.increment('smugmug_request_failures');
         if (/abort|timeout/i.test(String(err && (err.name || err.message) || ''))) {
@@ -886,15 +907,34 @@ async function fetchSmugJson(endpoint, options = {}) {
     }
 
     if (res.ok) {
-      const json = await res.json();
+      let json;
+      try { json = await res.json(); }
+      catch (err) {
+        if (aggregationScope?.resolution_reliability) {
+          aggregationScope.failures += 1;
+          recordWrestlingPeopleProviderFailure(aggregationScope, 0);
+        }
+        throw err;
+      }
+      if (aggregationScope?.resolution_reliability) aggregationScope.consecutive_provider_errors = 0;
       if (peopleTrace && isImagePageRequest) peopleTrace.increment('image_pages_fetched');
       return json;
     }
 
-    const text = await res.text();
-    if (aggregationScope) aggregationScope.failures += 1;
+    // Persistent refresh diagnostics retain status/path only, never provider response bodies.
+    const text = aggregationScope?.resolution_reliability ? '' : await res.text();
+    const expectedMissing = aggregationScope?.resolution_reliability && options.expectedMissing === true && res.status === 404;
+    if (expectedMissing) {
+      aggregationScope.candidate_not_found = (aggregationScope.candidate_not_found || 0) + 1;
+      aggregationScope.consecutive_provider_errors = 0;
+    } else {
+      if (aggregationScope) aggregationScope.failures += 1;
+      recordWrestlingPeopleProviderFailure(aggregationScope, res.status);
+    }
+    if (aggregationScope?.resolution_reliability && res.body?.cancel) await res.body.cancel().catch(() => {});
     const snippet = text.slice(0, 200).replace(/\s+/g, ' ').trim();
-    lastError = new Error(`SmugMug returned HTTP ${res.status} (${safeEndpoint})${snippet ? `: ${snippet}` : ''}`);
+    lastError = new Error(aggregationScope?.resolution_reliability ? `provider_http_${res.status}`
+      : `SmugMug returned HTTP ${res.status} (${safeEndpoint})${snippet ? `: ${snippet}` : ''}`);
     lastError.status = res.status;
     const retryAfter = res.headers?.get?.('retry-after');
     if (retryAfter != null) {
@@ -903,7 +943,7 @@ async function fetchSmugJson(endpoint, options = {}) {
     }
     if (peopleTrace) peopleTrace.increment('smugmug_request_failures');
 
-    if (!isSmugRateLimitStatus(res.status) || attempt >= retries) throw lastError;
+    if (aggregationScope?.resolution_reliability || !isSmugRateLimitStatus(res.status) || attempt >= retries) throw lastError;
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs * (attempt + 1)));
   }
 
@@ -7011,7 +7051,7 @@ function getWrestlingSmugPromotionSegment(value) {
   return clean.replace(/\s+Wrestling$/i, '').trim() || clean;
 }
 
-function getWrestlingMatchAlbumPathCandidates(match, row, item) {
+function getWrestlingMatchAlbumPathCandidates(match, row, item, options = {}) {
   const paths = [];
   const sourceValues = getWrestlingMatchAlbumSourceValues(match);
 
@@ -7034,6 +7074,8 @@ function getWrestlingMatchAlbumPathCandidates(match, row, item) {
   if (!matchSegments.length) return uniqueWrestlingSmugSourceValues(paths);
 
   const dateParts = getWrestlingShowDateParts(row, item);
+  // A display date such as 11/8/25 is not three nested provider folders.
+  if (options.strictDateSegments) dateParts.dateSegments = dateParts.dateSegments.filter(value => !/[\\/]/.test(value));
   const promotionShort = getWrestlingSmugPromotionSegment((row && row.promotion) || (item && item.promotion));
   const promotionSegments = getWrestlingSmugPathSegmentVariants((row && row.promotion) || (item && item.promotion));
   const showSegments = getWrestlingSmugPathSegmentVariants((row && row.show_name) || (item && item.show_name));
@@ -7140,6 +7182,7 @@ function setCachedSmugWrestlingFolderAlbums(parentPath, payload) {
   smugWrestlingFolderAlbumsCache.set(key, {
     fetchedAt: Date.now(),
     albums: Array.isArray(payload && payload.albums) ? payload.albums : [],
+    http_status: payload && payload.http_status || null,
     endpoint: payload && payload.endpoint ? payload.endpoint : '',
     api_url_before_api_key: payload && payload.api_url_before_api_key ? payload.api_url_before_api_key : ''
   });
@@ -7151,8 +7194,10 @@ async function fetchSmugWrestlingFolderAlbums(parentPath) {
 
   const cached = getCachedSmugWrestlingFolderAlbums(cleanParentPath);
   if (cached) return cached;
-  if (smugWrestlingFolderAlbumsInFlight.has(cleanParentPath)) {
-    return smugWrestlingFolderAlbumsInFlight.get(cleanParentPath);
+  const scope = wrestlingPeopleAggregationStorage.getStore();
+  const inFlight = scope?.resolution_reliability ? (scope.folderRequests ||= new Map()) : smugWrestlingFolderAlbumsInFlight;
+  if (inFlight.has(cleanParentPath)) {
+    return inFlight.get(cleanParentPath);
   }
 
   const endpoint = buildSmugFolderAlbumsEndpointFromPath(cleanParentPath);
@@ -7160,23 +7205,26 @@ async function fetchSmugWrestlingFolderAlbums(parentPath) {
     const payload = {
       endpoint,
       api_url_before_api_key: buildSmugApiDebugUrl(endpoint),
+      http_status: null,
       albums: []
     };
 
     try {
-      const json = await fetchSmugJson(endpoint);
+      const json = await fetchSmugJson(endpoint, { expectedMissing: true });
+      payload.http_status = 200;
       payload.albums = getSmugAlbums(json);
     } catch (err) {
       if (!isSmugHttpStatusError(err, 404)) throw err;
+      payload.http_status = 404;
     }
 
     setCachedSmugWrestlingFolderAlbums(cleanParentPath, payload);
     return payload;
   })().finally(() => {
-    smugWrestlingFolderAlbumsInFlight.delete(cleanParentPath);
+    inFlight.delete(cleanParentPath);
   });
 
-  smugWrestlingFolderAlbumsInFlight.set(cleanParentPath, run);
+  inFlight.set(cleanParentPath, run);
   return run;
 }
 
@@ -7248,7 +7296,79 @@ async function resolveSmugWrestlingShowAlbumId(row) {
   return '';
 }
 
-async function resolveSmugWrestlingMatchAlbum(match, row, item) {
+function getWrestlingPeopleResolutionCandidates(match, row, item) {
+  const ids = uniqueWrestlingSmugSourceValues([
+    match?.album_id, match?.albumId, match?.gallery_id, match?.galleryId,
+    ...getWrestlingMatchAlbumSourceValues(match).map(extractSmugAlbumKeyFromUrl)
+  ]).filter(value => /^[A-Za-z0-9]+$/.test(value));
+  // Legacy raw keys remain supported, but Match-1/Match1 are route tokens, not album IDs.
+  for (const value of getWrestlingMatchAlbumSourceValues(match)) {
+    if (isLikelySmugAlbumKeyCandidate(value) && !/^(?:match|segment)[-_ ]?\d+$/i.test(value) && !ids.includes(value)) ids.push(value);
+  }
+  return [
+    ...ids.map(id => ({ kind: 'album', value: id, path: `/album/${id}` })),
+    ...getWrestlingMatchAlbumPathCandidates(match, row, item, { strictDateSegments: true })
+      .filter(value => value.startsWith('Wrestling/') && !/[?#\x00-\x1f]/.test(value) && value.length <= 512)
+      .map(value => ({ kind: 'path', value, path: value }))
+  ].slice(0, 140);
+}
+
+async function resolveWrestlingPeopleAlbumCandidates(match, row, item, progress) {
+  const scope = wrestlingPeopleAggregationStorage.getStore();
+  const candidates = getWrestlingPeopleResolutionCandidates(match, row, item);
+  const signature = crypto.createHash('sha256').update(JSON.stringify(candidates)).digest('hex');
+  await progress.initialize(signature);
+  for (let index = progress.state.next_index; index < candidates.length; index += 1) {
+    assertWrestlingPeopleAggregationRunning(scope);
+    const candidate = candidates[index];
+    let albumId = '', status = null, outcome = 'album_not_found';
+    try {
+      if (candidate.kind === 'album') {
+        const json = await fetchSmugJson(`/album/${candidate.value}?_accept=application/json`, { expectedMissing: true });
+        status = 200;
+        const album = getSmugAlbumObject(json);
+        if (getSmugAlbumKey(album) === candidate.value) albumId = candidate.value;
+      } else {
+        const segments = getSmugPathSegments(candidate.value);
+        const payload = await fetchSmugWrestlingFolderAlbums(segments.slice(0, -1).join('/'));
+        status = payload.http_status;
+        const album = payload.albums.find(value => albumMatchesSmugMusicShowPath(value, candidate.value));
+        albumId = album ? getSmugAlbumKey(album) : '';
+      }
+      outcome = albumId ? 'resolved' : status === 404 ? 'candidate_not_found' : 'album_not_found';
+    } catch (err) {
+      if (err.code === 'AGGREGATION_REQUEST_LIMIT' || err.code === 'AGGREGATION_STOPPED' || scope.signal?.aborted) throw err;
+      status = Number.isInteger(err.status) ? err.status : null;
+      outcome = status === 404 ? 'candidate_not_found' : status === 401 || status === 403 ? 'authentication_failed'
+        : status === 429 ? 'rate_limited' : 'provider_error';
+      await progress.record(index, { path: candidate.path, response_code: status, outcome }, outcome === 'candidate_not_found');
+      if (outcome !== 'candidate_not_found') {
+        // Retain this candidate for an intentional recovery attempt, never turn an error into a miss.
+        assertWrestlingPeopleAggregationRunning(scope);
+        return { source: 'error' };
+      }
+      scope.resolution_no_progress = (scope.resolution_no_progress || 0) + 1;
+      if (scope.resolution_no_progress >= 20) scope.stop_reason ||= 'resolution_no_progress';
+      assertWrestlingPeopleAggregationRunning(scope);
+      continue;
+    }
+    // A resolved candidate stays retryable until the coordinator atomically checkpoints its album ID.
+    await progress.record(index, { path: candidate.path, response_code: status, outcome }, !albumId);
+    if (albumId) {
+      scope.resolution_no_progress = 0;
+      return { albumId, path: candidate.path, source: 'persistent_candidate' };
+    }
+    scope.resolution_no_progress = (scope.resolution_no_progress || 0) + 1;
+    if (scope.resolution_no_progress >= 20) scope.stop_reason ||= 'resolution_no_progress';
+    assertWrestlingPeopleAggregationRunning(scope);
+  }
+  return { source: 'candidates_exhausted' };
+}
+
+async function resolveSmugWrestlingMatchAlbum(match, row, item, progress = null) {
+  if (progress && wrestlingPeopleAggregationStorage.getStore()?.resolution_reliability) {
+    return resolveWrestlingPeopleAlbumCandidates(match, row, item, progress);
+  }
   const sourceValues = getWrestlingMatchAlbumSourceValues(match);
   const dateParts = getWrestlingShowDateParts(row, item);
   const cacheKey = uniqueWrestlingSmugSourceValues([
@@ -9924,6 +10044,12 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
       showIdentity && relatedShowsByPerson.has(matcher.personKey) && relatedShowsByPerson.get(matcher.personKey).has(showIdentity)
     ));
     if (!applicableMatchers.length) return;
+    const activeScope = wrestlingPeopleAggregationStorage.getStore();
+    if (activeScope?.stop_reason || activeScope?.limit_reached || activeScope?.signal?.aborted) {
+      summary.unresolved_albums += 1;
+      applicableMatchers.forEach(matcher => incompletePeople.add(matcher.personKey));
+      return;
+    }
 
     const match = row && row.match && typeof row.match === 'object' ? row.match : {};
     // Embedded photo arrays remain diagnostic samples, not evidence of a complete album inventory.
@@ -9939,7 +10065,7 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
     let resolved;
     try {
       const scope = wrestlingPeopleAggregationStorage.getStore();
-      const resolve = () => resolveSmugWrestlingMatchAlbum(match, row, item);
+      const resolve = (progress) => resolveSmugWrestlingMatchAlbum(match, row, item, progress);
       if (scope?.resolve) {
         const key = crypto.createHash('sha256').update(JSON.stringify([row.id, row.show_id, row.show_key,
           row.promotion, row.date, row.show_date, match])).digest('hex');
@@ -25104,7 +25230,8 @@ async function prepareWrestlingPhotoRefreshPerson(person, hooks) {
   const scope = Object.assign(hooks.budget, {
     limits: createWrestlingPeopleAggregationScope().limits, albumResults: new Map(),
     readAlbum: hooks.readAlbum, albumComplete: hooks.albumComplete, resolve: hooks.resolve,
-    signal: hooks.signal, assertOwned: hooks.assertOwned, resolutionSince: hooks.resolutionSince
+    signal: hooks.signal, assertOwned: hooks.assertOwned, resolutionSince: hooks.resolutionSince,
+    resolution_reliability: true
   });
   return wrestlingPeopleAggregationStorage.run(scope, async () => {
     try {
@@ -25114,7 +25241,7 @@ async function prepareWrestlingPhotoRefreshPerson(person, hooks) {
       for (const [id, pending] of scope.albumResults) albums.set(id, await pending);
       return { result: aggregation.summary.people.find(entry => Number(entry.person_id) === Number(person.id)) ||
         { person_id: Number(person.id), status: 'unavailable', complete: false }, albums,
-        limited: scope.limit_reached === true,
+        limited: scope.limit_reached === true, stop_reason: scope.stop_reason || '',
         coverage: { albums_considered: aggregation.summary.show_match_albums_considered,
           albums_resolved: aggregation.summary.unique_albums_resolved, unresolved_albums: aggregation.summary.unresolved_albums,
           complete_albums: aggregation.summary.complete_albums } };

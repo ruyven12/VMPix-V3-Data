@@ -179,6 +179,72 @@ test('isolated PostgreSQL: B4 checkpoint recovery, shared reuse, fencing, invali
       now += 86400001;
       assert.equal((await service().step(operation.operation_id, { confirm: true })).status, 'failed');
     });
+    await t.test('B5.2e legacy checkpoints survive cursor persistence, interruption and explicit recovery', async () => {
+      now += 1000;
+      let mode = 'seed', examined = [], abort = new AbortController();
+      const reliable = () => createWrestlingPeoplePhotoRefresh({ db, clock: () => now,
+        selectPeople: async connection => ({ people: (await connection.query('SELECT * FROM wrestling_people WHERE id = 61')).rows }),
+        prepare: async (person, hooks) => {
+          const albums = new Map();
+          for (let i = 0; i < 50; i++) {
+            const id = `Saved${i}`;
+            await hooks.resolve(id, async () => ({ albumId: id }), 1);
+            let photos = await hooks.readAlbum(id);
+            if (mode === 'seed') {
+              photos = Array.from({ length: i === 49 ? 113 : 100 }, (_, n) => ({ image_key: `K${i}n${n}`, caption: 'Alec Price' }));
+              Object.defineProperty(photos, 'aggregation', { value: { status: 'complete', complete: true, pages: 1,
+                image_records: photos.length, missing_identity: 0, missing_caption: 0, verified_at: new Date(now).toISOString() } });
+              await hooks.albumComplete(id, photos);
+            } else assert.ok(photos?.aggregation.complete, 'existing album must be reused');
+            albums.set(id, photos);
+          }
+          if (mode !== 'seed') await hooks.resolve('cursor', async progress => {
+            await progress.initialize('fixture-candidates-v1');
+            const index = progress.state.next_index;
+            examined.push(index);
+            await progress.record(index, { path: `Wrestling/Fixture/${index}/Match-1`,
+              response_code: mode === 'provider-error' ? 503 : 404,
+              outcome: mode === 'provider-error' ? 'provider_error' : 'candidate_not_found' }, mode !== 'provider-error');
+            if (mode === 'interrupt') { abort.abort(); hooks.assertOwned(); }
+            if (mode === 'provider-error') hooks.budget.stop_reason = 'provider_error_circuit_open';
+            return { source: 'candidates_exhausted' };
+          }, 1);
+          return { albums, limited: mode === 'seed', stop_reason: hooks.budget.stop_reason || '',
+            result: { person_id: person.id, complete: false, status: 'partial', album_ids: [...albums.keys(), 'Unresolved'] } };
+        }
+      });
+      const op = await reliable().start({ confirm: true, person_ids: [61] });
+      const seeded = await reliable().step(op.operation_id, { confirm: true });
+      assert.equal(seeded.status, 'paused'); assert.equal(seeded.progress.albums_checkpointed, 50);
+      assert.equal(seeded.progress.image_records_checkpointed, 5013);
+      const fingerprint = async () => (await db.query("SELECT md5(jsonb_agg(a ORDER BY album_id)::text) AS value FROM wrestling_photo_album_metadata a WHERE album_id LIKE 'Saved%' ")).rows[0].value;
+      const before = await fingerprint();
+      mode = 'interrupt';
+      const interrupted = await reliable().step(op.operation_id, { confirm: true }, { signal: abort.signal });
+      assert.equal(interrupted.status, 'interrupted');
+      assert.equal((await db.query("SELECT data->'resolution_progress'->'cursor'->>'next_index' AS n FROM wrestling_photo_refresh_operations WHERE operation_id=$1", [op.operation_id])).rows[0].n, '1');
+      abort = new AbortController(); mode = 'provider-error';
+      const failed = await reliable().step(op.operation_id, { confirm: true });
+      assert.equal(failed.status, 'partial'); assert.equal(failed.people[0].verified_count, null);
+      assert.equal(failed.resolution_diagnostics.stop_reason, 'provider_error_circuit_open');
+      assert.deepEqual(examined, [0, 1]);
+      const notRetried = await reliable().step(op.operation_id, { confirm: true });
+      assert.equal(notRetried.resolution_diagnostics.stop_reason, 'provider_error_circuit_open');
+      assert.equal(notRetried.progress.steps, failed.progress.steps);
+      assert.deepEqual(examined, [0, 1], 'ordinary continuation must not retry a failed person');
+      mode = 'recovery';
+      const resumed = await reliable().step(op.operation_id, { confirm: true, retry_failed: true });
+      assert.deepEqual(examined, [0, 1, 1], 'intentional retry resumes failed candidate, not prior 404');
+      assert.equal(resumed.progress.albums_checkpointed, 50); assert.equal(resumed.progress.image_records_checkpointed, 5013);
+      assert.equal(resumed.status, 'partial'); assert.equal(resumed.people[0].verified_count, null);
+      assert.equal(resumed.resolution_diagnostics.candidate_attempts, 2);
+      assert.equal(await fingerprint(), before);
+      await db.query("UPDATE wrestling_people SET aliases = ARRAY['Changed alias'] WHERE id = 61");
+      await reliable().step(op.operation_id, { confirm: true, retry_failed: true });
+      assert.deepEqual(examined, [0, 1, 1, 0], 'source fingerprint change invalidates the candidate cursor');
+      assert.equal(await fingerprint(), before);
+      await reliable().cancel(op.operation_id, { confirm: true });
+    });
     await t.test('aborted transaction releases/discards ownership and leaves no checked-out connection', async () => {
       const abort = new AbortController();
       await assert.rejects(withWrestlingPhotoRefreshGate(db, async gate => {

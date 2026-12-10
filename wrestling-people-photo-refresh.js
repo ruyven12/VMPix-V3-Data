@@ -69,6 +69,7 @@ async function withWrestlingPhotoRefreshGate(db, work, { signal, budgetMs = 1200
 
 function report(row) {
   const data = row.data;
+  const cursors = Object.values(data.resolution_progress || {});
   const people = Object.entries(data.people).map(([person_id, value]) => ({ person_id: Number(person_id),
     status: value.status, attempts: value.attempts, verified_count: value.verified_count ?? null,
     last_known_good_count: value.last_known_good_count ?? null, reason: value.reason || '', coverage: value.coverage || null }));
@@ -81,8 +82,15 @@ function report(row) {
       album_pages_checkpointed: Object.values(data.albums).reduce((sum, album) => sum + album.pages, 0),
       image_records_checkpointed: Object.values(data.albums).reduce((sum, album) => sum + album.image_records, 0),
       ...data.counters, counters_checkpointed: true }, people, warnings: data.warnings || [],
+    resolution_diagnostics: { stop_reason: data.stop_reason || '',
+      cursors: cursors.length, candidate_attempts: cursors.reduce((sum, value) => sum + (value.attempts || []).length, 0),
+      samples: cursors.flatMap(value => (value.attempts || []).map(attempt => ({
+        show_id: value.show_id, candidate_index: attempt.index, path: attempt.path,
+        response_code: attempt.response_code, outcome: attempt.outcome
+      }))).slice(-25) },
     limits: { people_per_step: 5, provider_requests_per_step: 100, page_requests_per_step: 50,
-      pages_per_album: 8, retries_per_request: 1, resolution_checkpoints: 5000, step_seconds: 120, operation_hours: 24 } };
+      pages_per_album: 8, retries_per_request: 1, resolution_checkpoints: 5000, step_seconds: 120, operation_hours: 24,
+      consecutive_provider_errors: 3, no_progress_candidates: 20, candidate_checkpoints: 5000 } };
 }
 
 function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs = 600000, clock = Date.now }) {
@@ -153,9 +161,13 @@ function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs
         data.warnings = ['Operation expired; create a new targeted operation.']; await save(row, gate.db); return report(row);
       }
       if ((await gate.db.query("SELECT operation_id FROM wrestling_photo_refresh_operations WHERE status IN ('pending','running','paused') AND operation_id <> $1 LIMIT 1", [id])).rows.length) throw fail('operation_active');
+      if (['partial', 'failed'].includes(row.status) && !input.retry_failed) return report(row);
       if (input.retry_failed) for (const value of Object.values(data.people)) if (value.status !== 'complete') {
         value.status = 'pending'; value.verified_count = null;
       }
+      // Old operations lack cursors; add only diagnostic state, preserving album/resolution evidence.
+      data.resolution_progress ||= {};
+      data.stop_reason = '';
       row.status = 'running'; data.counters.steps += 1; await save(row, gate.db);
       const store = storeFor(gate.db, data);
       // Completed people are rechecked against source changes before continuing a paused job.
@@ -166,13 +178,14 @@ function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs
         const current = currentSources.get(Number(key));
         if (!current || value.source_signature !== identity(current) + ':' + current.relationship_fingerprint) {
           value.status = 'pending'; value.verified_count = null;
-          data.resolutions = {}; data.resolution_since = new Date(clock()).toISOString();
+          data.resolutions = {}; data.resolution_progress = {}; data.resolution_since = new Date(clock()).toISOString();
         }
       }
-      const budget = { provider_requests: 0, page_requests: 0, retries: 0, failures: 0 };
+      const budget = { provider_requests: 0, page_requests: 0, retries: 0, failures: 0, candidate_not_found: 0 };
       const baseCounters = { ...data.counters };
       const checkpoint = async () => {
-        for (const name of ['provider_requests', 'page_requests', 'retries', 'failures']) data.counters[name] = (baseCounters[name] || 0) + budget[name];
+        for (const name of ['provider_requests', 'page_requests', 'retries', 'failures', 'candidate_not_found']) data.counters[name] = (baseCounters[name] || 0) + budget[name];
+        data.stop_reason = budget.stop_reason || (budget.limit_reached ? 'request_limit' : '');
         await save(row, gate.db);
       };
       const resolutionsInFlight = new Map();
@@ -185,7 +198,39 @@ function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs
           if (data.resolutions[key]) return data.resolutions[key];
           if (!resolutionsInFlight.has(key)) resolutionsInFlight.set(key, (async () => {
             gate.assertOwned();
-            const resolved = await resolve();
+            const progress = {
+              state: null,
+              initialize: async signature => {
+                if (!data.resolution_progress[key] || data.resolution_progress[key].signature !== signature) {
+                  if (!data.resolution_progress[key] && Object.keys(data.resolution_progress).length >= 5000) {
+                    budget.stop_reason = 'resolution_checkpoint_limit'; throw fail('resolution_checkpoint_limit');
+                  }
+                  data.resolution_progress[key] = { signature, show_id: showId, next_index: 0, attempts: [] };
+                }
+                progress.state = data.resolution_progress[key];
+              },
+              record: async (index, entry, advance) => {
+                gate.assertOwned();
+                const state = progress.state;
+                if (!state || !Number.isInteger(index) || index < 0 || index >= 140
+                  || typeof entry.path !== 'string' || entry.path.length > 512 || /[?#\x00-\x1f]/.test(entry.path)
+                  || !/^(Wrestling\/|\/album\/[A-Za-z0-9]+$)/.test(entry.path)
+                  || !['resolved', 'candidate_not_found', 'album_not_found', 'authentication_failed', 'rate_limited', 'provider_error'].includes(entry.outcome)) {
+                  budget.stop_reason = 'invalid_resolution_diagnostic'; throw fail('invalid_resolution_diagnostic');
+                }
+                const previous = state.attempts.findIndex(attempt => attempt.index === index);
+                if (previous < 0 && Object.values(data.resolution_progress).reduce((n, value) => n + value.attempts.length, 0) >= 5000) {
+                  budget.stop_reason = 'resolution_checkpoint_limit'; throw fail('resolution_checkpoint_limit');
+                }
+                const attempt = { index, path: entry.path, outcome: entry.outcome,
+                  response_code: Number.isInteger(entry.response_code) && entry.response_code >= 100 && entry.response_code <= 599 ? entry.response_code : null };
+                if (previous >= 0) state.attempts[previous] = attempt; else state.attempts.push(attempt);
+                if (advance) state.next_index = index + 1;
+                try { await checkpoint(); }
+                catch (error) { budget.stop_reason = 'checkpoint_failed'; throw error; }
+              }
+            };
+            const resolved = await resolve(progress);
             if (resolved?.albumId) {
               if (Object.keys(data.resolutions).length >= 5000) throw fail('resolution_checkpoint_limit');
               data.resolutions[key] = { albumId: resolved.albumId, show_id: showId, source: 'operation_checkpoint' };
@@ -205,28 +250,32 @@ function createWrestlingPeoplePhotoRefresh({ db, selectPeople, prepare, maxAgeMs
         const pending = Object.keys(data.people).filter(key => data.people[key].status === 'pending').slice(0, size);
         for (const key of pending) {
           gate.assertOwned();
-          if (budget.provider_requests >= 100 || budget.page_requests >= 50) break;
+          if (budget.stop_reason || budget.provider_requests >= 100 || budget.page_requests >= 50) break;
           const person = await store.readSource(Number(key)), progress = data.people[key];
           if (!person) { progress.status = 'unavailable'; progress.reason = 'person_missing'; await save(row, gate.db); continue; }
           const signature = identity(person) + ':' + person.relationship_fingerprint;
           if (progress.source_signature && progress.source_signature !== signature) {
-            data.resolutions = {}; resolutionsInFlight.clear();
+            data.resolutions = {}; data.resolution_progress = {}; resolutionsInFlight.clear();
             data.resolution_since = hooks.resolutionSince = new Date(clock()).toISOString();
           }
           progress.source_signature = signature; progress.attempts += 1;
           await checkpoint();
           const before = Object.keys(data.albums).length;
+          const beforeCandidates = Object.values(data.resolution_progress).reduce((n, value) => n + value.next_index, 0);
           const attempt = store.newAttempt();
           try {
             const outcome = await prepare(person, hooks);
             gate.assertOwned();
+            if (outcome.stop_reason) outcome.result = { ...outcome.result, status: 'partial', complete: false, verified_count: null };
             const publication = await store.publish(person, attempt, outcome.result, outcome.albums);
             const capped = outcome.limited === true;
             progress.status = publication.status;
-            if (capped && Object.keys(data.albums).length > before) progress.status = 'pending';
+            const candidateProgress = Object.values(data.resolution_progress).reduce((n, value) => n + value.next_index, 0) > beforeCandidates;
+            if (capped && !outcome.stop_reason && (Object.keys(data.albums).length > before || candidateProgress)) progress.status = 'pending';
+            if (outcome.stop_reason) progress.status = 'partial';
             progress.verified_count = publication.verified_count;
             progress.last_known_good_count = publication.last_known_good_count;
-            progress.reason = capped ? 'request_limit' : publication.status === 'complete' ? '' : 'incomplete_album_coverage';
+            progress.reason = outcome.stop_reason || (capped ? 'request_limit' : publication.status === 'complete' ? '' : 'incomplete_album_coverage');
             progress.coverage = outcome.coverage || null;
           } catch (_) {
             gate.assertOwned();

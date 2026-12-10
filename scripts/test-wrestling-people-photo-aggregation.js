@@ -57,7 +57,8 @@ function harness(provider = () => page([]), overrides = {}) {
     ...overrides
   });
   const names = [
-    'createWrestlingPeopleAggregationScope', 'consumeWrestlingPeopleAggregationRequest', 'fetchSmugJson', 'isSmugRateLimitStatus',
+    'createWrestlingPeopleAggregationScope', 'consumeWrestlingPeopleAggregationRequest', 'assertWrestlingPeopleAggregationRunning',
+    'recordWrestlingPeopleProviderFailure', 'fetchSmugJson', 'isSmugRateLimitStatus',
     'canonicalWrestlingArchiveImageKey', 'getSmugNestedField', 'getSmugAlbumImages', 'hasSmugNextPage', 'mapWithConcurrency', 'setCachedSmugWrestlingAlbumId',
     'normalizeWrestlingPersonExactMatchKey', 'getWrestlingPersonPhotoMatchKeys', 'getWrestlingCaptionTokenKeys',
     'getWrestlingPeoplePhotoAggregationPhotoKey', 'createWrestlingPeoplePhotoAggregationMatchersForRows',
@@ -243,7 +244,8 @@ test('provider/page limits include retries, resolution calls, and concurrent wor
     await assert.rejects(f.ctx.fetchSmugJson('/folder/path'), /limit reached/);
     await assert.rejects(f.ctx.fetchSmugJson('/folder/path'), /limit reached/);
   });
-  assert.equal(scope.provider_requests, 3);
+  // Once either execution budget is exhausted, even a different request kind must stop.
+  assert.equal(scope.provider_requests, 2);
   assert.equal(scope.page_requests, 2);
 });
 
@@ -327,4 +329,162 @@ test('match cap stays partial and unconfigured provider stays unavailable', asyn
   f.ctx.isSmugMugConfigured = () => false;
   assert.equal((await f.people()).meta.get('alec price').status, 'unavailable');
   assert.equal(f.calls.length, 1);
+});
+
+function resolutionHarness(provider, paths = ['Wrestling/Limitless/110825/Match-1']) {
+  const f = harness(provider, {
+    getWrestlingMatchAlbumPathCandidates: () => paths,
+    extractSmugAlbumKeyFromUrl: value => String(value || '').match(/\/album\/([A-Za-z0-9]+)/)?.[1] || '',
+    getSmugPathSegments: value => String(value || '').split('/').filter(Boolean),
+    buildSmugFolderAlbumsEndpointFromPath: value => `/folder/user/fixture/${value}!albums`,
+    buildSmugApiDebugUrl: value => value,
+    getCachedSmugWrestlingFolderAlbums: () => null, setCachedSmugWrestlingFolderAlbums() {},
+    smugWrestlingFolderAlbumsInFlight: new Map(),
+    albumMatchesSmugMusicShowPath: (album, value) => album.path === value,
+    isSmugHttpStatusError: (err, status) => err.status === status
+  });
+  vm.runInContext(['uniqueWrestlingSmugSourceValues', 'getWrestlingMatchAlbumSourceValues',
+    'isLikelySmugAlbumKeyCandidate', 'getWrestlingPeopleResolutionCandidates', 'resolveWrestlingPeopleAlbumCandidates',
+    'fetchSmugWrestlingFolderAlbums', 'getSmugAlbums', 'getSmugAlbumObject', 'getSmugAlbumKey'].map(functionSource).join('\n'), f.ctx);
+  const scope = f.ctx.createWrestlingPeopleAggregationScope(); scope.resolution_reliability = true;
+  const progress = { state: { next_index: 0, attempts: [] },
+    async initialize(signature) {
+      if (this.state.signature && this.state.signature !== signature) this.state = { next_index: 0, attempts: [] };
+      this.state.signature = signature;
+    },
+    async record(index, entry, advance) {
+      this.state.attempts[index] = entry;
+      if (advance) this.state.next_index = index + 1;
+    }
+  };
+  return { ...f, scope, progress,
+    resolve: (match = { match_url: 'Match-1' }) => f.ctx.wrestlingPeopleAggregationStorage.run(scope,
+      () => f.ctx.resolveWrestlingPeopleAlbumCandidates(match, {}, {}, progress)) };
+}
+
+test('B5.2e missing candidate 404 is a recorded miss, not a provider failure, and is not repeated', async () => {
+  const f = resolutionHarness(() => ({ httpStatus: 404 }));
+  assert.equal((await f.resolve()).source, 'candidates_exhausted');
+  assert.equal(f.scope.failures, 0); assert.equal(f.scope.candidate_not_found, 1);
+  assert.equal(f.progress.state.next_index, 1);
+  assert.equal(f.progress.state.attempts[0].response_code, 404);
+  assert.equal(f.progress.state.attempts[0].outcome, 'candidate_not_found');
+  assert.doesNotMatch(JSON.stringify(f.progress.state), /private|APIKey|token/);
+  await f.resolve(); assert.equal(f.calls.length, 1);
+});
+
+for (const [status, reason] of [[401, 'provider_authentication_failed'], [403, 'provider_authentication_failed'], [429, 'provider_rate_limited']]) {
+  test(`B5.2e HTTP ${status} stops all subsequent scheduling without retry`, async () => {
+    const f = resolutionHarness(() => ({ httpStatus: status }));
+    await assert.rejects(f.resolve(), { code: 'AGGREGATION_STOPPED' });
+    assert.equal(f.scope.stop_reason, reason); assert.equal(f.scope.failures, 1);
+    assert.equal(f.scope.retries, 0); assert.equal(f.progress.state.next_index, 0);
+    assert.equal(f.progress.state.attempts[0].response_code, status);
+    await assert.rejects(f.resolve(), { code: 'AGGREGATION_STOPPED' });
+    assert.equal(f.calls.length, 1);
+  });
+}
+
+test('B5.2e three provider errors open the circuit; explicit new scope can recover the same candidate', async () => {
+  let good = false;
+  const target = 'Wrestling/Limitless/110825/Match-1';
+  const f = resolutionHarness(() => good ? { Response: { Album: [{ AlbumKey: 'A', path: target }] } } : { httpStatus: 503 });
+  for (let n = 0; n < 2; n++) assert.equal((await f.resolve()).source, 'error');
+  await assert.rejects(f.resolve(), { code: 'AGGREGATION_STOPPED' });
+  assert.equal(f.scope.stop_reason, 'provider_error_circuit_open'); assert.equal(f.calls.length, 3);
+  good = true;
+  const fresh = f.ctx.createWrestlingPeopleAggregationScope(); fresh.resolution_reliability = true;
+  const result = await f.ctx.wrestlingPeopleAggregationStorage.run(fresh, () => f.ctx.resolveWrestlingPeopleAlbumCandidates({}, {}, {}, f.progress));
+  assert.equal(result.albumId, 'A'); assert.equal(f.calls.length, 4);
+});
+
+test('B5.2e no-progress breaker advances cursor and leaves unresolved coverage incomplete', async () => {
+  const paths = Array.from({ length: 30 }, (_, n) => `Wrestling/Unknown/${n}/Match-1`);
+  const f = resolutionHarness(() => ({ httpStatus: 404 }), paths);
+  await assert.rejects(f.resolve(), { code: 'AGGREGATION_STOPPED' });
+  assert.equal(f.scope.stop_reason, 'resolution_no_progress'); assert.equal(f.calls.length, 20);
+  assert.equal(f.progress.state.next_index, 20); assert.equal(f.scope.failures, 0);
+  const fresh = f.ctx.createWrestlingPeopleAggregationScope(); fresh.resolution_reliability = true;
+  assert.equal((await f.ctx.wrestlingPeopleAggregationStorage.run(fresh,
+    () => f.ctx.resolveWrestlingPeopleAlbumCandidates({}, {}, {}, f.progress))).source, 'candidates_exhausted');
+  assert.equal(f.calls.length, 30); assert.equal(new Set(f.calls).size, 30);
+});
+
+test('B5.2e budget boundary preserves unattempted candidate and schedules no extra requests', async () => {
+  const f = resolutionHarness(() => ({ httpStatus: 404 }), ['Wrestling/A/Match-1', 'Wrestling/B/Match-1']);
+  f.scope.limits.provider_requests = 1;
+  await assert.rejects(f.resolve(), { code: 'AGGREGATION_REQUEST_LIMIT' });
+  assert.equal(f.calls.length, 1); assert.equal(f.progress.state.next_index, 1);
+  await assert.rejects(f.resolve(), { code: 'AGGREGATION_REQUEST_LIMIT' });
+  assert.equal(f.calls.length, 1);
+});
+
+test('B5.2e known album identity precedes speculative paths; successful cursor remains recoverable until resolution checkpoint', async () => {
+  const f = resolutionHarness(() => ({ Response: { Album: { AlbumKey: 'Known' } } }));
+  assert.equal((await f.resolve({ album_id: 'Known', match_url: 'Match-1' })).albumId, 'Known');
+  assert.match(f.calls[0], /^\/album\/Known\?/); assert.equal(f.calls.length, 1);
+  assert.equal(f.progress.state.next_index, 0);
+  assert.equal(f.progress.state.attempts[0].outcome, 'resolved');
+  assert.equal(f.ctx.getWrestlingPeopleResolutionCandidates({ match_url: 'Match1' }, {}, {})[0].kind, 'path');
+});
+
+test('B5.2e strict candidates omit display-date folder splits without changing normal gallery candidates', () => {
+  const f = resolutionHarness(() => page([]));
+  Object.assign(f.ctx, {
+    normalizeWrestlingSmugPathSegment: value => String(value || '').trim(),
+    getSmugAlbumPathFromUrl: () => '',
+    getWrestlingSmugPathSegmentVariants: value => value ? [value] : [],
+    getWrestlingSmugPromotionSegment: value => value.replace(/ Wrestling$/, ''),
+    getWrestlingShowDateParts: () => ({ dateFolder: '110825', year: '2025', dateSegments: ['110825', '11/8/25'] })
+  });
+  vm.runInContext(['addWrestlingMatchAlbumPathCandidate', 'getWrestlingMatchAlbumPathCandidates'].map(functionSource).join('\n'), f.ctx);
+  const row = { promotion: 'Limitless Wrestling', show_name: 'Fixture' };
+  const strict = f.ctx.getWrestlingPeopleResolutionCandidates({ match_url: 'Match-1' }, row, {});
+  assert.equal(strict[0].value, 'Wrestling/Limitless/110825/Match-1');
+  assert.ok(strict.every(candidate => !candidate.path.includes('11/8/25')));
+  assert.ok(f.ctx.getWrestlingMatchAlbumPathCandidates({ match_url: 'Match-1' }, row, {}).some(value => value.includes('11/8/25')));
+});
+
+test('B5.2e cancellation is not a provider failure and keeps the candidate retryable', async () => {
+  const abort = new AbortController();
+  const f = resolutionHarness(() => { abort.abort(); throw Error('synthetic cancellation'); });
+  f.scope.signal = abort.signal;
+  await assert.rejects(f.resolve(), { code: 'AGGREGATION_STOPPED' });
+  assert.equal(f.scope.failures, 0); assert.equal(f.progress.state.next_index, 0);
+  assert.equal(f.progress.state.attempts.length, 0); assert.equal(f.calls.length, 1);
+  await assert.rejects(f.resolve(), { code: 'AGGREGATION_STOPPED' });
+  assert.equal(f.calls.length, 1);
+});
+
+test('B5.2e authentication circuit opens on headers without reading private response bodies', async () => {
+  const f = resolutionHarness(() => page([]));
+  let cancelled = false;
+  f.ctx.fetch = async endpoint => {
+    f.calls.push(endpoint);
+    return { ok: false, status: 401, text: async () => { throw Error('body must not be read'); },
+      headers: { get: () => null }, body: { cancel: async () => { cancelled = true; assert.equal(f.scope.stop_reason, 'provider_authentication_failed'); } } };
+  };
+  await assert.rejects(f.resolve(), { code: 'AGGREGATION_STOPPED' });
+  assert.equal(cancelled, true); assert.equal(f.calls.length, 1);
+  assert.equal(f.progress.state.attempts[0].response_code, 401);
+});
+
+test('B5.2e concurrent resolutions drain already-started requests without scheduling after circuit opens', async () => {
+  const f = resolutionHarness(() => page([]));
+  const releases = [];
+  f.ctx.fetch = async endpoint => {
+    f.calls.push(endpoint);
+    return new Promise(resolve => releases.push(() => resolve({ ok: false, status: 403,
+      text: async () => '', headers: { get: () => null } })));
+  };
+  const first = f.resolve({ album_id: 'A' });
+  const secondProgress = { ...f.progress, state: { next_index: 0, attempts: [] } };
+  const second = f.ctx.wrestlingPeopleAggregationStorage.run(f.scope,
+    () => f.ctx.resolveWrestlingPeopleAlbumCandidates({ album_id: 'B' }, {}, {}, secondProgress));
+  while (releases.length < 2) await new Promise(resolve => setImmediate(resolve));
+  releases[0](); await assert.rejects(first, { code: 'AGGREGATION_STOPPED' });
+  await assert.rejects(f.resolve({ album_id: 'C' }), { code: 'AGGREGATION_STOPPED' });
+  assert.equal(f.calls.length, 2);
+  releases[1](); await assert.rejects(second, { code: 'AGGREGATION_STOPPED' });
+  assert.equal(f.scope.failures, 2);
 });
