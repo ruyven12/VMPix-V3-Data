@@ -12,6 +12,7 @@ const { buildPossibleDuplicatesResponse } = require('./possible-duplicates');
 const importReporting = require('./import-reporting');
 const { createCalendar } = require('./todoist-calendar');
 const { createContactRouter } = require('./contact');
+const { createWrestlingPeoplePhotoStore } = require('./wrestling-people-photo-store');
 const { createMusicVenuePhotoCensus } = require('./music-venue-photo-census');
 const { createMusicPeopleRelationshipStore, readSource: readMusicPeopleRelationshipSource,
   describeRelationships: describeMusicPeopleRelationships, matchesIdentity: musicPeopleRelationshipsMatchIdentity } = require('./music-people-relationship-store');
@@ -94,6 +95,15 @@ const WRESTLING_MATCH_GALLERY_TRACE_ENABLED = /^(?:1|true|yes|on)$/i.test(String
 const WRESTLING_MATCH_GALLERY_METADATA_TRACE_ENABLED = /^(?:1|true|yes|on)$/i.test(String(process.env.WRESTLING_MATCH_GALLERY_METADATA_TRACE || '').trim());
 const wrestlingPeopleTraceStorage = new AsyncLocalStorage();
 const wrestlingPeopleAggregationStorage = new AsyncLocalStorage();
+let wrestlingPeoplePhotoStore;
+const wrestlingPeoplePhotoRefreshes = new Set();
+
+function getWrestlingPeoplePhotoStore() {
+  if (!wrestlingPeoplePhotoStore) wrestlingPeoplePhotoStore = createWrestlingPeoplePhotoStore({
+    db: dbPool, maxAgeMs: WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS
+  });
+  return wrestlingPeoplePhotoStore;
+}
 
 function createWrestlingPeopleAggregationScope() {
   return {
@@ -8113,9 +8123,10 @@ function normalizeWrestlingPersonExactMatchKey(value) {
 function buildWrestlingPersonDbApiItem(row, appearanceCounts = new Map(), photoCounts = new Map(), photoMeta = new Map()) {
   const personKey = normalizeWrestlingPersonExactMatchKey(row && row.name);
   const counts = appearanceCounts.get(personKey) || {};
-  const hasPhotoCount = photoCounts && typeof photoCounts.has === 'function' ? photoCounts.has(personKey) : false;
-  const photoCount = hasPhotoCount ? photoCounts.get(personKey) : 0;
-  const meta = photoMeta && typeof photoMeta.get === 'function' ? photoMeta.get(personKey) : null;
+  const photoIdentity = photoCounts?.has(Number(row.id)) ? Number(row.id) : personKey;
+  const hasPhotoCount = photoCounts && typeof photoCounts.has === 'function' ? photoCounts.has(photoIdentity) : false;
+  const photoCount = hasPhotoCount ? photoCounts.get(photoIdentity) : 0;
+  const meta = photoMeta && typeof photoMeta.get === 'function' ? photoMeta.get(photoIdentity) : null;
   const item = {
     id: toIntegerCount(row.id),
     slug: row.slug || '',
@@ -8134,6 +8145,12 @@ function buildWrestlingPersonDbApiItem(row, appearanceCounts = new Map(), photoC
     if (meta.status) item.photo_count_status = meta.status;
     if (meta.source) item.photo_count_source = meta.source;
     if (meta.warning) item.photo_count_warning = meta.warning;
+    if (Object.prototype.hasOwnProperty.call(meta, 'verifiedAt')) {
+      item.photo_count_verified_at = meta.verifiedAt;
+      item.photo_count_complete = meta.complete === true;
+      item.photo_count_last_attempt_status = meta.lastAttemptStatus;
+      item.photo_count_coverage = meta.coverage || null;
+    }
   }
 
   return item;
@@ -8329,6 +8346,24 @@ function buildWrestlingPeopleCachedPhotoAggregation(rows = []) {
           : 'unavailable'
     }
   };
+}
+
+async function buildWrestlingPeoplePersistentPhotoAggregation(rows = []) {
+  const counts = new Map(), meta = new Map(), warnings = [];
+  let records = new Map();
+  try { records = await getWrestlingPeoplePhotoStore().read(rows); }
+  catch (_) { warnings.push('Verified photo-count storage is unavailable; no provider scan was started.'); }
+  rows.forEach(row => {
+    const id = Number(row.id);
+    const record = records.get(id) || { count: 0, status: 'unavailable', source: 'none', verifiedAt: null,
+      complete: false, lastAttemptStatus: 'unavailable', warning: warnings[0] || 'No verified count is stored.' };
+    counts.set(id, record.count);
+    meta.set(id, record);
+  });
+  return { counts, meta, warnings, summary: { source: 'postgres_verified', cache_hit_count: 0,
+    status: rows.length && [...meta.values()].every(record => record.complete) ? 'complete'
+      : [...meta.values()].some(record => record.status === 'stale') ? 'stale' : 'unavailable',
+    show_match_albums_considered: 0, albums_scanned: 0, albums_resolved: 0 } };
 }
 async function buildWrestlingPeoplePhotoCounts() {
   if (!isSmugMugConfigured() || !String(process.env.DATABASE_URL || '').trim()) {
@@ -8539,7 +8574,7 @@ async function getWrestlingPeoplePhotoAggregationPersonRows(requestedPerson, col
 function getWrestlingPeoplePhotoAggregationCurrentPhotoCount(row, cachedPhotoCounts) {
   const personKey = normalizeWrestlingPersonExactMatchKey(row && row.name);
   if (!personKey || !cachedPhotoCounts) return 0;
-  return toIntegerCount(cachedPhotoCounts.get(personKey));
+  return toIntegerCount(cachedPhotoCounts.get(cachedPhotoCounts.has(Number(row.id)) ? Number(row.id) : personKey));
 }
 
 function buildWrestlingPeoplePhotoAggregationPersonRows(rows, appearanceCounts, cachedPhotoCounts) {
@@ -8905,7 +8940,19 @@ async function fetchWrestlingPeoplePhotoAggregationAlbumPhotos(albumId) {
   if (scope.albumResults.has(cleanAlbumId)) return scope.albumResults.get(cleanAlbumId);
   // Gallery samples have no completeness certificate. Only reuse this fully enumerated metadata cache.
   const cached = getCachedWrestlingPeoplePhotoAggregationAlbumPhotos(cleanAlbumId);
-  if (cached) return cached;
+  if (cached && !scope.forceAlbumRefresh && (!scope.store || (Number.isFinite(Date.parse(cached.aggregation?.verified_at))
+    && Date.now() - Date.parse(cached.aggregation.verified_at) <= WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS))) {
+    scope.albumResults.set(cleanAlbumId, Promise.resolve(cached));
+    return cached;
+  }
+  if (scope.store && !scope.forceAlbumRefresh) {
+    const stored = await scope.store.readAlbum(cleanAlbumId);
+    if (stored) {
+      setCachedWrestlingPeoplePhotoAggregationAlbumPhotos(cleanAlbumId, stored);
+      scope.albumResults.set(cleanAlbumId, Promise.resolve(stored));
+      return stored;
+    }
+  }
   if (wrestlingPeoplePhotoAggregationAlbumPhotosInFlight.has(cleanAlbumId)) {
     const pending = wrestlingPeoplePhotoAggregationAlbumPhotosInFlight.get(cleanAlbumId);
     scope.albumResults.set(cleanAlbumId, pending);
@@ -8966,6 +9013,7 @@ async function fetchWrestlingPeoplePhotoAggregationAlbumPhotos(albumId) {
           coverage.complete = coverage.missing_identity === 0 && coverage.missing_caption === 0;
           coverage.status = coverage.complete ? 'complete' : 'partial';
           coverage.reason = coverage.complete ? '' : 'image_identity_or_caption_metadata_missing';
+          if (coverage.complete) coverage.verified_at = new Date().toISOString();
           if (coverage.complete) setCachedWrestlingPeoplePhotoAggregationAlbumPhotos(cleanAlbumId, photos);
           return photos;
         }
@@ -9483,7 +9531,7 @@ function getWrestlingPeoplePhotoAggregationPersonMeta(personRows, photoAggregati
   const meta = photoAggregation && photoAggregation.meta;
   (Array.isArray(personRows) ? personRows : []).forEach((row) => {
     const personKey = normalizeWrestlingPersonExactMatchKey(row && row.name);
-    const personMeta = meta && typeof meta.get === 'function' ? meta.get(personKey) : null;
+    const personMeta = meta && typeof meta.get === 'function' ? meta.get(meta.has(Number(row.id)) ? Number(row.id) : personKey) : null;
     metaRows.push({
       personKey,
       name: row && row.name || '',
@@ -9762,7 +9810,7 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
   const unresolved = [];
   matchers.forEach((matcher) => {
     const personCache = getCachedWrestlingPeoplePhotoAggregationPersonCount(matcher);
-    if (personCache?.status === 'complete') {
+    if (personCache?.status === 'complete' && !options.forcePreparation) {
       counts.set(matcher.personKey, toIntegerCount(personCache.count));
       meta.set(matcher.personKey, {
         status: personCache.status || 'cached',
@@ -9954,6 +10002,7 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
       observed_individual_count: observedCount,
       observed_team_only_count: [...teamPhotos].filter((key) => !photoSets.get(matcher.personKey)?.has(key)).length,
       image_records: imageRecords, duplicate_image_records: imageRecords - uniquePhotos.size,
+      album_ids: albums,
       coverage_scope: 'resolved_match_albums_of_related_shows' });
     counts.set(matcher.personKey, count);
     meta.set(matcher.personKey, { status, source, warning });
@@ -10167,14 +10216,11 @@ async function buildWrestlingPeoplePhotoAggregationDiagnosticResponse(query = {}
   const appearanceCounts = await getWrestlingPeopleAppearanceCounts(personRows.map((row) => row.name));
   const cachedPhotoCounts = getCachedWrestlingPeoplePhotoCounts();
   const fixedPhotoAggregation = await buildWrestlingPeoplePagePhotoAggregation(personRows, { warnings });
-  const currentEndpointPhotoCounts = personRows.map((row) => {
-    const personKey = normalizeWrestlingPersonExactMatchKey(row && row.name);
-    return fixedPhotoAggregation.counts.has(personKey)
-      ? toIntegerCount(fixedPhotoAggregation.counts.get(personKey))
-      : getWrestlingPeoplePhotoAggregationCurrentPhotoCount(row, cachedPhotoCounts);
-  });
+  const persistedPhotoAggregation = await buildWrestlingPeoplePersistentPhotoAggregation(personRows);
+  warnings.push(...persistedPhotoAggregation.warnings);
+  const currentEndpointPhotoCounts = personRows.map(row => getWrestlingPeoplePhotoAggregationCurrentPhotoCount(row, persistedPhotoAggregation.counts));
   const currentEndpointPhotoCount = currentEndpointPhotoCounts.length ? Math.max(...currentEndpointPhotoCounts) : 0;
-  const responsePersonRows = buildWrestlingPeoplePhotoAggregationPersonRows(personRows, appearanceCounts, fixedPhotoAggregation.counts);
+  const responsePersonRows = buildWrestlingPeoplePhotoAggregationPersonRows(personRows, appearanceCounts, persistedPhotoAggregation.counts);
   const lookupEntries = buildWrestlingPeoplePhotoAggregationLookupEntries(requestedPerson, personRows);
   const matchRows = await getWrestlingPeoplePhotoAggregationMatchedMatches(lookupEntries, warnings);
   const matches = summarizeWrestlingPeoplePhotoAggregationMatches(matchRows, lookupEntries, sampleLimit);
@@ -10186,7 +10232,7 @@ async function buildWrestlingPeoplePhotoAggregationDiagnosticResponse(query = {}
   const apiAggregationPhotoScan = await scanWrestlingPeoplePhotoAggregationSources(apiAggregationShowMatchRows, sampleLimit, warnings);
   const apiAggregationCaptionBreakdown = buildWrestlingPeoplePhotoAggregationCaptionBreakdown(apiAggregationPhotoScan.allPhotoRefs, lookupEntries, sampleLimit);
   const apiAggregationAlbumCoverage = buildWrestlingPeoplePhotoAggregationAlbumCoverage(apiAggregationPhotoScan, lookupEntries, sampleLimit);
-  const currentApiAggregation = buildWrestlingPeoplePhotoAggregationCurrentApiReport(personRows, fixedPhotoAggregation, currentEndpointPhotoCount, warnings);
+  const currentApiAggregation = buildWrestlingPeoplePhotoAggregationCurrentApiReport(personRows, persistedPhotoAggregation, currentEndpointPhotoCount, warnings);
   const parityAnalysis = buildWrestlingPeoplePhotoAggregationParityAnalysis({
     expectedCount,
     currentCount: currentEndpointPhotoCount,
@@ -10469,7 +10515,8 @@ async function handleWrestlingPeopleDbRequest(req, res) {
       peopleTrace.endStage('appearance_count', appearanceStartedAt, { peopleCount: result.rows.length }, true);
     }
     const photoAggregationStartedAt = peopleTrace && peopleTrace.startStage('photo_aggregation');
-    const photoAggregation = buildWrestlingPeopleCachedPhotoAggregation(result.rows);
+    const photoAggregation = await buildWrestlingPeoplePersistentPhotoAggregation(result.rows);
+    warnings.push(...photoAggregation.warnings);
     if (peopleTrace) {
       peopleTrace.endStage('photo_aggregation', photoAggregationStartedAt, {
         status: photoAggregation.summary.status,
@@ -24962,6 +25009,45 @@ app.get('/api/admin/diagnostics/wrestling', async (req, res) => {
 
 app.get('/api/admin/diagnostics/wrestling/people/photo-aggregation', async (req, res) => {
   return handleWrestlingPeoplePhotoAggregationDiagnosticRequest(req, res);
+});
+
+app.post('/api/admin/wrestling/people/:person_id/photo-count/refresh', express.json({ limit: '2kb' }), async (req, res) => {
+  // No development bypass or query-string secret may authorize a persistent refresh.
+  const bearer = /^Bearer\s+(.+)$/i.exec(String(req.get('authorization') || ''))?.[1];
+  const authorized = res.locals?.v3AdminSessionAuthorized || [req.get('x-admin-token'), bearer]
+    .filter(Boolean).some(token => adminTokenMatches(token, getConfiguredAdminSecrets()));
+  if (!authorized) return res.status(401).json({ ok: false, error: 'admin_auth_required' });
+  const id = Number(req.params.person_id);
+  if (!/^\d+$/.test(req.params.person_id) || !Number.isSafeInteger(id) || id < 1 || id > 2147483647
+    || req.body?.confirm !== true || (req.body.force_refresh != null && typeof req.body.force_refresh !== 'boolean')) {
+    return res.status(400).json({ ok: false, error: 'person_id_and_confirmation_required' });
+  }
+  if (wrestlingPeoplePhotoRefreshes.has(id)) return res.status(409).json({ ok: false, error: 'person_refresh_active' });
+  wrestlingPeoplePhotoRefreshes.add(id);
+  const store = getWrestlingPeoplePhotoStore();
+  let attempt;
+  try {
+    const person = await store.readSource(id);
+    if (!person) return res.status(404).json({ ok: false, error: 'person_not_found' });
+    await store.read([person]); // Verify additive tables exist before any provider work; never run DDL here.
+    attempt = store.newAttempt();
+    const scope = createWrestlingPeopleAggregationScope();
+    scope.store = store;
+    scope.forceAlbumRefresh = req.body.force_refresh === true;
+    const aggregation = await wrestlingPeopleAggregationStorage.run(scope, () =>
+      buildWrestlingPeoplePagePhotoAggregation([person], { forcePreparation: true }));
+    const result = aggregation.summary.people.find(entry => Number(entry.person_id) === id)
+      || { person_id: id, status: 'unavailable', complete: false };
+    const albums = new Map();
+    for (const [albumId, pending] of scope.albumResults) albums.set(albumId, await pending);
+    const publication = await store.publish(person, attempt, result, albums);
+    return res.json({ ok: publication.status === 'complete', person_id: id, ...publication,
+      provider_workload: { limits: scope.limits, provider_requests: scope.provider_requests,
+        page_requests: scope.page_requests, retries: scope.retries, failures: scope.failures } });
+  } catch (_) {
+    if (attempt) { try { await store.recordFailure(id, attempt); } catch (_) { /* Last-known-good rows remain untouched. */ } }
+    return res.status(503).json({ ok: false, error: 'photo_count_refresh_unavailable', person_id: id });
+  } finally { wrestlingPeoplePhotoRefreshes.delete(id); }
 });
 
 app.get('/api/music/bands/db', async (req, res) => {

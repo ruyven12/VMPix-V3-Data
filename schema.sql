@@ -562,6 +562,26 @@ ALTER TABLE IF EXISTS wrestling_people
 CREATE UNIQUE INDEX IF NOT EXISTS wrestling_people_slug_key
     ON wrestling_people (slug);
 
+-- Explicit, bounded Wrestling People refreshes only. No startup/provider scan is required.
+-- Separate tables avoid unrelated stats-snapshot rebuild/cleanup namespaces.
+CREATE TABLE IF NOT EXISTS wrestling_photo_album_metadata (
+    album_id TEXT PRIMARY KEY,
+    metadata JSONB NOT NULL,
+    fingerprint TEXT NOT NULL,
+    verified_at TIMESTAMPTZ NOT NULL,
+    CHECK ((metadata->'coverage'->>'complete' = 'true') IS TRUE),
+    CHECK ((jsonb_typeof(metadata->'photos') = 'array') IS TRUE)
+);
+
+CREATE TABLE IF NOT EXISTS wrestling_person_photo_counts (
+    person_id INTEGER PRIMARY KEY,
+    verified JSONB,
+    last_attempt JSONB NOT NULL,
+    attempt_started_at TIMESTAMPTZ NOT NULL,
+    CHECK (verified IS NULL OR ((verified->>'complete' = 'true'
+      AND (verified->>'photo_count')::bigint >= 0) IS TRUE))
+);
+
 CREATE TABLE IF NOT EXISTS wrestling_venues (
     id SERIAL PRIMARY KEY,
     venue_id TEXT UNIQUE,
