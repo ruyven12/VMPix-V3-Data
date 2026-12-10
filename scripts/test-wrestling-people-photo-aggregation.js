@@ -363,6 +363,128 @@ function resolutionHarness(provider, paths = ['Wrestling/Limitless/110825/Match-
       () => f.ctx.resolveWrestlingPeopleAlbumCandidates(match, {}, {}, progress)) };
 }
 
+// Run the real coordinator -> server adapter -> resolver chain, mocking only I/O boundaries.
+function refreshResolutionHarness(provider, paths) {
+  const clone = value => JSON.parse(JSON.stringify(value));
+  const now = Date.now(), publications = [], albumPhotos = new Map();
+  let saved = { operation_id: 'fixture', status: 'paused', data: {
+    started_at: new Date(now).toISOString(), reuse_after: new Date(now - 600000).toISOString(),
+    options: { force_refresh: false, album_ids: [] },
+    people: { 61: { status: 'pending', attempts: 3, source_signature: 'identity:relationships' } },
+    albums: Object.fromEntries(Array.from({ length: 100 }, (_, n) => [`Saved${n}`,
+      { pages: 1, image_records: n === 99 ? 137 : 87, fingerprint: `F${n}` }])),
+    resolutions: { saved: { albumId: 'Saved0', show_id: 37, source: 'operation_checkpoint' } },
+    counters: { steps: 3, provider_requests: 214, page_requests: 103, failures: 98, retries: 0 }
+  } };
+  const originalAlbums = clone(saved.data.albums), originalResolutions = clone(saved.data.resolutions);
+  const db = { query: async (sql, values) => {
+    if (sql.startsWith('SELECT * FROM wrestling_photo_refresh_operations')) return { rows: [clone(saved)] };
+    if (sql.includes('operation_id <>')) return { rows: [] };
+    if (sql.startsWith('UPDATE wrestling_photo_refresh_operations')) {
+      saved = { ...saved, status: values[1], data: JSON.parse(values[2]), updated_at: new Date(now).toISOString() };
+      return { rows: [clone(saved)] };
+    }
+    throw Error('Unexpected fixture query');
+  } };
+  const refresh = fs.readFileSync(path.join(__dirname, '..', 'wrestling-people-photo-refresh.js'), 'utf8');
+  const rest = refresh.slice(refresh.indexOf('function createWrestlingPeoplePhotoRefresh('));
+  const coordinator = vm.createContext({
+    report: require('../wrestling-people-photo-refresh').report,
+    identity: () => 'identity', operationId: value => value,
+    fail: code => Object.assign(Error(code), { code }),
+    withWrestlingPhotoRefreshGate: async (_db, work) => work({ db, assertOwned() {} }),
+    createWrestlingPeoplePhotoStore: () => ({
+      readSources: async () => new Map(), readSource: async () => ({ ...person, relationship_fingerprint: 'relationships' }),
+      newAttempt: () => ({}), readAlbum: async id => albumPhotos.get(id) || null,
+      saveAlbum: async (id, photos) => {
+        assert.equal(photos.aggregation.complete, true);
+        albumPhotos.set(id, photos);
+        return { pages: photos.aggregation.pages, image_records: photos.length, fingerprint: 'fixture' };
+      },
+      publish: async (_person, _attempt, result) => {
+        publications.push(clone(result));
+        assert.equal(result.verified_count !== null, result.complete);
+        return { ...result, last_known_good_count: null };
+      },
+      recordFailure: async () => { assert.fail('Unexpected preparation failure'); }
+    })
+  });
+  vm.runInContext(rest.slice(0, rest.indexOf('\n}') + 2), coordinator);
+  function restart() {
+    const f = resolutionHarness(provider, paths);
+    const rows = [{ show_id: 38, match: { match_url: 'Match-1', participants: ['Alec Price'] } }];
+    f.ctx.getWrestlingPeoplePhotoAggregationMatchedMatches = async () => rows;
+    f.ctx.getWrestlingPeoplePhotoAggregationShowMatchRowsForMatchedEvents = async () => rows;
+    f.ctx.getWrestlingShowDateParts = () => ({ dateFolder: '110825' });
+    f.ctx.getCachedSmugWrestlingAlbumId = () => { assert.fail('Persistent refresh bypassed the cursor-enabled resolver'); };
+    vm.runInContext(functionSource('resolveSmugWrestlingMatchAlbum'), f.ctx);
+    const service = coordinator.createWrestlingPeoplePhotoRefresh({ db, clock: () => now,
+      prepare: f.ctx.prepareWrestlingPhotoRefreshPerson });
+    return { ...f, step: input => service.step('fixture', { confirm: true, batch_size: 1, ...input }) };
+  }
+  return { restart, publications, saved: () => clone(saved), assertPreserved() {
+    for (const [id, album] of Object.entries(originalAlbums)) assert.deepEqual(saved.data.albums[id], album);
+    assert.equal(Object.values(originalAlbums).reduce((sum, album) => sum + album.image_records, 0), 8750);
+    assert.deepEqual(saved.data.resolutions.saved, originalResolutions.saved);
+  } };
+}
+
+test('B5.2j refresh operation forwards progress, persists diagnostics and resumes without repeating exhausted paths', async () => {
+  const paths = ['Wrestling/Missing/110825/Match-1', 'Wrestling/Found/110825/Match-1', 'Wrestling/Never/110825/Match-1'];
+  let recovered = false;
+  const f = refreshResolutionHarness(endpoint => {
+    if (endpoint.includes('/Missing/')) return { httpStatus: 404 };
+    if (endpoint.includes('/Found/')) return recovered
+      ? { Response: { Album: [{ AlbumKey: 'NewAlbum', path: paths[1] }] } } : { httpStatus: 429 };
+    if (endpoint.startsWith('/album/NewAlbum!images')) return page([
+      image('Individual'), image('Individual'), image('Team', 'Bustah and the Brain')
+    ]);
+    assert.fail('Unexpected provider request');
+  }, paths);
+  const cold = f.restart(), stopped = await cold.step();
+  assert.equal(stopped.resolution_diagnostics.cursors, 1, 'refresh wrapper must forward the coordinator progress argument');
+  assert.equal(stopped.status, 'partial');
+  assert.equal(stopped.resolution_diagnostics.stop_reason, 'provider_rate_limited');
+  assert.deepEqual(stopped.resolution_diagnostics.samples.map(s => [s.path, s.outcome, s.response_code]), [
+    [paths[0], 'candidate_not_found', 404], [paths[1], 'rate_limited', 429]
+  ]);
+  assert.equal(cold.calls.length, 2);
+  assert.equal(stopped.progress.failures, 99); assert.equal(stopped.progress.candidate_not_found, 1);
+  assert.equal(stopped.progress.albums_checkpointed, 100); assert.equal(stopped.progress.image_records_checkpointed, 8750);
+  assert.equal(Object.values(f.saved().data.resolution_progress)[0].next_index, 1);
+  assert.equal(stopped.people[0].verified_count, null);
+  f.assertPreserved();
+
+  const resumed = f.restart();
+  await resumed.step();
+  assert.equal(resumed.calls.length, 0, 'ordinary continuation must not retry a stopped failure');
+  recovered = true;
+  const completed = await resumed.step({ retry_failed: true });
+  assert.equal(completed.status, 'complete');
+  assert.equal(resumed.calls.length, 2, 'retry only the retained candidate and its image page');
+  assert.equal(resumed.calls.some(endpoint => endpoint.includes('/Missing/') || endpoint.includes('/Never/')), false);
+  assert.equal(completed.people[0].verified_count, 1, 'deduplicate ImageKeys and exclude team-only captions');
+  assert.equal(completed.progress.albums_checkpointed, 101); assert.equal(completed.progress.image_records_checkpointed, 8753);
+  assert.equal(completed.progress.provider_requests, 218); assert.equal(completed.progress.page_requests, 104);
+  assert.equal(completed.progress.failures, 99); assert.equal(completed.progress.retries, 0);
+  assert.equal(completed.resolution_diagnostics.samples[1].outcome, 'resolved');
+  assert.equal(f.publications.at(-1).complete, true);
+  f.assertPreserved();
+});
+
+test('B5.2j refresh operation enforces the no-progress circuit breaker through the real resolver', async () => {
+  const paths = Array.from({ length: 25 }, (_, i) => `Wrestling/Missing${i}/110825/Match-1`);
+  const f = refreshResolutionHarness(() => ({ httpStatus: 404 }), paths);
+  const run = f.restart(), result = await run.step();
+  assert.equal(result.status, 'partial');
+  assert.equal(result.resolution_diagnostics.stop_reason, 'resolution_no_progress');
+  assert.equal(result.resolution_diagnostics.candidate_attempts, 20);
+  assert.equal(Object.values(f.saved().data.resolution_progress)[0].next_index, 20);
+  assert.equal(run.calls.length, 20); assert.equal(result.progress.failures, 98);
+  assert.equal(result.progress.candidate_not_found, 20); assert.equal(result.people[0].verified_count, null);
+  f.assertPreserved();
+});
+
 test('B5.2e missing candidate 404 is a recorded miss, not a provider failure, and is not repeated', async () => {
   const f = resolutionHarness(() => ({ httpStatus: 404 }));
   assert.equal((await f.resolve()).source, 'candidates_exhausted');

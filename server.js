@@ -10089,7 +10089,7 @@ async function buildWrestlingPeoplePagePhotoAggregation(rows = [], options = {})
       if (scope?.resolve) {
         const key = crypto.createHash('sha256').update(JSON.stringify([row.id, row.show_id, row.show_key,
           row.promotion, row.date, row.show_date, match])).digest('hex');
-        resolved = await scope.resolve(key, () => scope.limit_reached ? { source: 'request_limit' } : resolve(), row.show_id);
+        resolved = await scope.resolve(key, (progress) => scope.limit_reached ? { source: 'request_limit' } : resolve(progress), row.show_id);
       } else resolved = scope?.limit_reached ? { source: 'request_limit' } : await resolve();
     } catch (_) {
       resolved = { source: 'error' };
