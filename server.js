@@ -7051,7 +7051,25 @@ function getWrestlingSmugPromotionSegment(value) {
   return clean.replace(/\s+Wrestling$/i, '').trim() || clean;
 }
 
+function getConfirmedWrestlingShowArchiveFolder(row, item) {
+  // Owner-confirmed event override; this is not a global promotion alias.
+  if (Number(row?.show_id ?? item?.show_id) !== 37) return '';
+  const name = String(row?.show_name || item?.show_name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (name !== 'massacre in maine' || getWrestlingShowDateParts(row, item).dateFolder !== '110825') return '';
+  return 'Wrestling/Limitless/110825';
+}
+
+function getConfirmedWrestlingMatchArchivePaths(match, row, item) {
+  const folder = getConfirmedWrestlingShowArchiveFolder(row, item);
+  if (!folder) return null;
+  const token = String(match?.match_url || match?.matchUrl || '').trim();
+  // Preserve the stored match identifier; do not derive one from its order or other fields.
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(token) ? [`${folder}/${token}`] : [];
+}
+
 function getWrestlingMatchAlbumPathCandidates(match, row, item, options = {}) {
+  const confirmed = getConfirmedWrestlingMatchArchivePaths(match, row, item);
+  if (confirmed !== null) return confirmed;
   const paths = [];
   const sourceValues = getWrestlingMatchAlbumSourceValues(match);
 
@@ -7297,6 +7315,8 @@ async function resolveSmugWrestlingShowAlbumId(row) {
 }
 
 function getWrestlingPeopleResolutionCandidates(match, row, item) {
+  const confirmed = getConfirmedWrestlingMatchArchivePaths(match, row, item);
+  if (confirmed !== null) return confirmed.map(value => ({ kind: 'path', value, path: value }));
   const ids = uniqueWrestlingSmugSourceValues([
     match?.album_id, match?.albumId, match?.gallery_id, match?.galleryId,
     ...getWrestlingMatchAlbumSourceValues(match).map(extractSmugAlbumKeyFromUrl)

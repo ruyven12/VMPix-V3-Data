@@ -344,6 +344,7 @@ function resolutionHarness(provider, paths = ['Wrestling/Limitless/110825/Match-
     isSmugHttpStatusError: (err, status) => err.status === status
   });
   vm.runInContext(['uniqueWrestlingSmugSourceValues', 'getWrestlingMatchAlbumSourceValues',
+    'getConfirmedWrestlingShowArchiveFolder', 'getConfirmedWrestlingMatchArchivePaths',
     'isLikelySmugAlbumKeyCandidate', 'getWrestlingPeopleResolutionCandidates', 'resolveWrestlingPeopleAlbumCandidates',
     'fetchSmugWrestlingFolderAlbums', 'getSmugAlbums', 'getSmugAlbumObject', 'getSmugAlbumKey'].map(functionSource).join('\n'), f.ctx);
   const scope = f.ctx.createWrestlingPeopleAggregationScope(); scope.resolution_reliability = true;
@@ -487,4 +488,59 @@ test('B5.2e concurrent resolutions drain already-started requests without schedu
   assert.equal(f.calls.length, 2);
   releases[1](); await assert.rejects(second, { code: 'AGGREGATION_STOPPED' });
   assert.equal(f.scope.failures, 2);
+});
+
+const massacre = { show_id: 37, show_name: 'Massacre In Maine', date: '11/8/25', promotion: 'GCW and Limitless Wrestling' };
+function mappedResolutionHarness(albums) {
+  const f = resolutionHarness(() => ({ Response: { Album: albums } }));
+  Object.assign(f.ctx, {
+    getWrestlingShowDateParts: row => ({ dateFolder: row.date === '11/8/25' ? '110825' : '010126' }),
+    smugWrestlingFolderAlbumsCache: new Map(), SMUG_WRESTLING_MATCH_PHOTOS_CACHE_VERSION: 'fixture'
+  });
+  vm.runInContext(['getCachedSmugWrestlingFolderAlbums', 'setCachedSmugWrestlingFolderAlbums'].map(functionSource).join('\n'), f.ctx);
+  return f;
+}
+
+test('B5.2g confirmed mapping preserves IDs and promotion and is isolated to show 37/date/name', () => {
+  const f = mappedResolutionHarness([]);
+  const match = { match_url: 'Match-1', album_id: 'Conflicting' };
+  const before = JSON.stringify([massacre, match]);
+  const candidates = f.ctx.getWrestlingPeopleResolutionCandidates(match, massacre, {});
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].path, 'Wrestling/Limitless/110825/Match-1');
+  assert.equal(JSON.stringify([massacre, match]), before);
+  for (const row of [{ ...massacre, show_id: 38 }, { ...massacre, date: '1/1/26' }, { ...massacre, show_name: 'Different' }]) {
+    assert.equal(f.ctx.getWrestlingPeopleResolutionCandidates(match, row, {})[0].kind, 'album');
+  }
+  assert.equal(f.ctx.getWrestlingPeopleResolutionCandidates({ match_order: 1 }, massacre, {}).length, 0);
+  assert.equal(f.ctx.getWrestlingPeopleResolutionCandidates({ match_url: '../Other' }, massacre, {}).length, 0);
+  // The normal gallery path builder also returns only the confirmed path, before speculative logic.
+  vm.runInContext(functionSource('getWrestlingMatchAlbumPathCandidates'), f.ctx);
+  assert.equal(f.ctx.getWrestlingMatchAlbumPathCandidates(match, massacre, {}).join(), 'Wrestling/Limitless/110825/Match-1');
+});
+
+test('B5.2g all ten exact match albums share one event listing, including subsequent warm requests', async () => {
+  const albums = Array.from({ length: 10 }, (_, i) => ({ AlbumKey: `Album${i + 1}`, path: `Wrestling/Limitless/110825/Match-${i + 1}` }));
+  const f = mappedResolutionHarness(albums);
+  const resolve = n => {
+    const progress = { ...f.progress, state: { signature: 'old-speculative-list', next_index: 120, attempts: [] } };
+    return f.ctx.wrestlingPeopleAggregationStorage.run(f.scope, async () => {
+      const result = await f.ctx.resolveWrestlingPeopleAlbumCandidates({ match_url: `Match-${n}` }, massacre, {}, progress);
+      assert.equal(progress.state.attempts[0].path, `Wrestling/Limitless/110825/Match-${n}`);
+      return result.albumId;
+    });
+  };
+  assert.deepEqual(await Promise.all(Array.from({ length: 10 }, (_, i) => resolve(i + 1))), albums.map(a => a.AlbumKey));
+  assert.equal(await resolve(1), 'Album1');
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0], '/folder/user/fixture/Wrestling/Limitless/110825!albums');
+});
+
+test('B5.2g missing confirmed match remains unresolved without speculative fallback', async () => {
+  const f = mappedResolutionHarness([{ AlbumKey: 'WrongMatch', path: 'Wrestling/Limitless/110825/Match-2' }]);
+  const result = await f.ctx.wrestlingPeopleAggregationStorage.run(f.scope,
+    () => f.ctx.resolveWrestlingPeopleAlbumCandidates({ match_url: 'Match-1' }, massacre, {}, f.progress));
+  assert.equal(result.source, 'candidates_exhausted'); assert.equal(result.albumId, undefined);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.progress.state.attempts[0].outcome, 'album_not_found');
 });

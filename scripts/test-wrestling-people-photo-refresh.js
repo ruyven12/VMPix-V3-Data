@@ -116,3 +116,56 @@ test('show and album targeting include associated individuals without widening t
   await assert.rejects(ctx.selectWrestlingPhotoRefreshPeople(db, selection({ show_ids: [999] })), { code: 'selection_unresolved' });
   assert.ok(queries.every(sql => sql.startsWith('SELECT')));
 });
+
+test('B5.2g candidate signature invalidates only affected cursors and retains all 50 album checkpoints', async () => {
+  const clone = value => JSON.parse(JSON.stringify(value));
+  const now = Date.now();
+  let saved = { operation_id: 'fixture', status: 'paused', data: {
+    started_at: new Date(now).toISOString(), reuse_after: new Date(now - 600000).toISOString(),
+    options: { force_refresh: false, album_ids: [] },
+    people: { 61: { status: 'pending', attempts: 2, source_signature: 'identity:relationships' } },
+    albums: Object.fromEntries(Array.from({ length: 50 }, (_, n) => [`A${n}`, { pages: 1, image_records: n === 49 ? 113 : 100, fingerprint: `F${n}` }])),
+    resolutions: { good: { albumId: 'A0', show_id: 38 } },
+    resolution_progress: {
+      unrelated: { signature: 'unchanged', show_id: 38, next_index: 17, attempts: [] },
+      ...Object.fromEntries(Array.from({ length: 10 }, (_, n) => [`match${n + 1}`, { signature: 'old-speculative-list', show_id: 37, next_index: 120, attempts: [] }]))
+    }, counters: { steps: 2, provider_requests: 157, page_requests: 53, failures: 97, retries: 0 }
+  } };
+  const oldAlbums = JSON.stringify(saved.data.albums), oldUnrelated = JSON.stringify(saved.data.resolution_progress.unrelated);
+  const db = { query: async (sql, values) => {
+    if (sql.startsWith('SELECT * FROM wrestling_photo_refresh_operations')) return { rows: [clone(saved)] };
+    if (sql.includes('operation_id <>')) return { rows: [] };
+    if (sql.startsWith('UPDATE wrestling_photo_refresh_operations')) {
+      saved = { ...saved, status: values[1], data: JSON.parse(values[2]), updated_at: new Date(now).toISOString() };
+      return { rows: [clone(saved)] };
+    }
+    throw Error('Unexpected fixture query');
+  } };
+  const ctx = vm.createContext({ report, selection, identity: () => 'identity', operationId: value => value,
+    fail: code => Object.assign(Error(code), { code }),
+    withWrestlingPhotoRefreshGate: async (_db, work) => work({ db, assertOwned() {} }),
+    createWrestlingPeoplePhotoStore: () => ({ readSources: async () => new Map(),
+      readSource: async () => ({ id: 61, relationship_fingerprint: 'relationships' }), newAttempt: () => ({}),
+      publish: async () => ({ status: 'partial', verified_count: null, last_known_good_count: null }) }) });
+  const refresh = fs.readFileSync(path.join(__dirname, '..', 'wrestling-people-photo-refresh.js'), 'utf8');
+  const start = refresh.indexOf('function createWrestlingPeoplePhotoRefresh(');
+  const rest = refresh.slice(start);
+  vm.runInContext(rest.slice(0, rest.indexOf('\n}') + 2), ctx);
+  const service = ctx.createWrestlingPeoplePhotoRefresh({ db, clock: () => now, prepare: async (_person, hooks) => {
+    assert.equal((await hooks.resolve('good', () => { throw Error('existing resolution must be reused'); }, 38)).albumId, 'A0');
+    for (let n = 1; n <= 10; n++) await hooks.resolve(`match${n}`, async progress => {
+      await progress.initialize(`confirmed-folder-match-${n}`);
+      assert.equal(progress.state.next_index, 0);
+      await progress.record(0, { path: `Wrestling/Limitless/110825/Match-${n}`, response_code: 200, outcome: 'resolved' }, false);
+      return { albumId: `Confirmed${n}` };
+    }, 37);
+    return { result: { status: 'partial', complete: false }, albums: new Map() };
+  } });
+  const result = await service.step('fixture', { confirm: true, batch_size: 1 });
+  assert.equal(result.people[0].verified_count, null);
+  assert.equal(result.progress.albums_checkpointed, 50); assert.equal(result.progress.image_records_checkpointed, 5013);
+  assert.equal(JSON.stringify(saved.data.albums), oldAlbums);
+  assert.equal(JSON.stringify(saved.data.resolution_progress.unrelated), oldUnrelated);
+  assert.equal(saved.data.resolutions.good.albumId, 'A0');
+  assert.equal(Object.keys(saved.data.resolutions).length, 11);
+});
