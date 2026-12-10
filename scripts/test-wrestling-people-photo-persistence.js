@@ -5,8 +5,10 @@ const { test } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const crypto = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { createWrestlingPeoplePhotoStore, identity, SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL, STORED_RESOLUTIONS_SQL } = require('../wrestling-people-photo-store');
+const { createWrestlingPeoplePhotoStore, identity, SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL,
+  STORED_RESOLUTIONS_SQL, ATTRIBUTION_ROSTER_SQL, SHARED_ALBUM_IDS_SQL } = require('../wrestling-people-photo-store');
 const NOW = Date.parse('2026-12-10T12:00:00Z');
 const person = { id: 61, name: 'Alec Price', aliases: ['The Prize City OG'], teams: ['Bustah and the Brain'], relationship_fingerprint: 'source-a' };
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -20,18 +22,24 @@ const complete = (count, ids = ['A']) => ({ person_id: 61, status: 'complete', c
 
 // SQL boundary fixture: transaction rollback, restart, read-back and competing attempts, no network.
 function fixture() {
-  const f = { now: NOW, source: clone(person), calls: [], active: 0, fail: null,
     resolutions: [], signature: identity(person) + ':' + person.relationship_fingerprint,
     data: { people: {}, albums: {} } };
+  const roster = () => [f.source, ...f.otherPeople].filter(Boolean).sort((a, b) => a.id - b.id);
+  const attributionFingerprint = () => crypto.createHash('md5').update(JSON.stringify(roster()
+    .map(row => [row.id, row.name, row.aliases, row.teams]))).digest('hex');
   async function query(sql, values = [], tx) {
     f.calls.push(sql);
     if (f.fail === sql) throw Error('synthetic database failure');
     const data = tx?.data || f.data;
     if (sql === STORED_RESOLUTIONS_SQL) return { rows: values[1] === f.signature
       ? clone(f.resolutions.filter(row => values[2].includes(row.key))) : [] };
+    if (sql === ATTRIBUTION_ROSTER_SQL) return { rows: roster().map(row => ({ ...clone(row),
+      attribution_fingerprint: attributionFingerprint() })) };
+    if (sql === SHARED_ALBUM_IDS_SQL) return { rows: Object.keys(data.albums).sort().slice(0, 1001).map(album_id => ({ album_id })) };
     if (sql === SOURCE_SQL) return { rows: f.source && f.source.id === values[0] ? [clone(f.source)] : [] };
     if (sql === LOAD_SQL) return { rows: values[0].flatMap(id => data.people[id] ? [{ ...clone(data.people[id]), current_person: clone(f.source),
       current_relationship_fingerprint: f.source.relationship_fingerprint,
+      current_attribution_fingerprint: attributionFingerprint(),
       current_albums: Object.values(data.albums).map(a => ({ album_id: a.album_id, fingerprint: a.fingerprint, verified_at: a.verified_at })) }] : []) };
     if (sql === ATTEMPT_SQL) {
       const [id, verifiedJson, attemptJson, started] = values;
@@ -104,16 +112,16 @@ test('B5.2p historical stored metadata yields deduplicated partials, no album wr
   assert.equal(api.knownCount, 2); assert.equal(api.knownStatus, 'partial'); assert.equal(api.complete, false);
 });
 
-test('B5.2p missing, corrupt, ambiguous and future metadata never falls back or confirms zero', async () => {
-  for (const mode of ['missing', 'corrupt', 'ambiguous', 'future', 'zero', 'source']) {
+test('B5.3a missing, corrupt, future and empty shared metadata remains unavailable', async () => {
+  for (const mode of ['missing', 'corrupt', 'future', 'zero', 'team']) {
     const f = await storedFixture();
+    delete f.data.albums.B;
     f.resolutions = [{ key: storedKeys[0], album_id: 'A' }];
     if (mode === 'missing') delete f.data.albums.A;
     if (mode === 'corrupt') f.data.albums.A.fingerprint = 'wrong';
-    if (mode === 'ambiguous') f.resolutions.push({ key: storedKeys[0], album_id: 'B' });
     if (mode === 'future') f.data.albums.A.verified_at = new Date(f.now + 1).toISOString();
     if (mode === 'zero') await f.store().saveAlbum('A', photos([]));
-    if (mode === 'source') f.signature = 'stale-source';
+    if (mode === 'team') await f.store().saveAlbum('A', photos([['Team', 'Bustah and the Brain']]));
     const result = await f.store().publishStored(person, storedKeys);
     assert.equal(result.status, 'unavailable', mode); assert.equal(result.known_count, null, mode);
     assert.equal(result.provider_requests, 0); assert.equal(f.data.people[61].verified, null);
@@ -121,18 +129,81 @@ test('B5.2p missing, corrupt, ambiguous and future metadata never falls back or 
   }
 });
 
-test('B5.2p preserves fresh verified zero and stale verified totals without renewing timestamps', async () => {
+test('B5.3a shared captions work without individual resolution history and never establish complete coverage', async () => {
+  for (const mode of ['none', 'stale', 'ambiguous']) {
+    const f = await storedFixture();
+    if (mode === 'none') f.resolutions = [];
+    if (mode === 'stale') f.signature = 'stale-source';
+    if (mode === 'ambiguous') f.resolutions = [{ key: storedKeys[0], album_id: 'A' }, { key: storedKeys[0], album_id: 'B' }];
+    const before = clone(f.data.albums);
+    const result = await f.store().publishStored(person, storedKeys);
+    assert.equal(result.known_count, 2, mode); assert.equal(result.status, 'partial', mode);
+    assert.equal(result.known_coverage.scope, 'shared_stored_album_captions');
+    assert.equal(result.known_coverage.shared_album_count, 2);
+    assert.equal(result.known_coverage.resolved_album_count, 0);
+    assert.equal(result.provider_requests, 0); assert.equal(f.data.people[61].verified, null);
+    assert.deepEqual(f.data.albums, before);
+  }
+});
+
+test('B5.3a exact individual tokens exclude ambiguous owners and team aliases, not independent names', async () => {
+  const f = fixture();
+  f.source.aliases = ['The Prize City OG', ' The Prize  City OG ', 'Shared Alias', 'Jordan Oliver', 'Bustah and the Brain'];
+  f.otherPeople = [{ id: 190, name: 'Jordan Oliver', aliases: ['Shared Alias'], teams: ['Bustah and the Brain'] }];
+  await f.store().saveAlbum('A', photos([
+    ['i-K1', ' Alec  Price '], ['K2', 'The Prize City OG'], ['K3', 'Someone; ALEC PRICE'],
+    ['TeamPerson', 'Bustah and the Brain; Alec Price'],
+    ['Shared', 'Shared Alias'], ['CanonicalCollision', 'Jordan Oliver'], ['Team', 'Bustah and the Brain'],
+    ['Substring', 'Alec Price Jr'], ['Comma', 'Alec Price, Someone'], ['Slash', 'Alec Price / Someone']
+  ]));
+  await f.store().saveAlbum('B', photos([['K1', 'Alec Price'], ['K2', 'The Prize City OG']]));
+  const result = await f.store().publishStored(clone(f.source), []);
+  assert.equal(result.known_count, 4); assert.equal(result.status, 'partial');
+  assert.equal(result.provider_requests, 0); assert.equal(f.data.people[61].verified, null);
+});
+
+test('B5.3a another person acquiring an alias invalidates shared attribution before republication', async () => {
   const f = await storedFixture();
-  f.now = NOW;
-  await f.publish(0, new Map([['A', photos([])]]));
-  const verified = clone(f.data.people[61].verified);
-  assert.equal((await f.store().publishStored(person, storedKeys)).verified_count, 0);
-  assert.deepEqual(f.data.people[61].verified, verified);
+  await f.store().publishStored(person, []);
+  assert.equal((await f.store().read([person])).get(61).knownCount, 2);
+  f.otherPeople.push({ id: 190, name: 'Jordan Oliver', aliases: ['The Prize City OG'], teams: [] });
+  f.calls = [];
+  const stale = (await f.store().read([person])).get(61);
+  assert.equal(stale.knownCount, null); assert.equal(stale.knownStatus, 'stale');
+  assert.ok(f.calls.every(sql => sql === LOAD_SQL));
+  f.now++;
+  assert.equal((await f.store().publishStored(person, [])).known_count, 1);
+});
+
+test('B5.3a legacy partial evidence survives deployment and same-count upgrade preserves its timestamp', async () => {
+  const f = fixture();
+  await f.publish(null, new Map([['A', photos([['K1', 'Alec Price'], ['K2', 'The Prize City OG']])]]),
+    { person_id: 61, status: 'partial', complete: false, album_ids: ['A'], unresolved_albums: 1 });
+  const legacy = clone(f.data.people[61].last_attempt.known);
+  assert.equal(Object.hasOwn(legacy, 'attribution_fingerprint'), false);
+  f.otherPeople.push({ id: 190, name: 'Jordan Oliver', aliases: [], teams: ['Bustah and the Brain'] });
   f.now += 86400001;
-  const partial = await f.store().publishStored(person, storedKeys);
-  assert.equal(partial.known_count, 2);
-  assert.deepEqual(f.data.people[61].verified, verified);
-  assert.equal((await f.store().read([person])).get(61).status, 'stale');
+  assert.equal((await f.store().read([person])).get(61).knownCount, 2);
+  const upgraded = await f.store().publishStored(person, []);
+  assert.equal(upgraded.known_count, 2); assert.equal(upgraded.known_count_at, legacy.calculated_at);
+  assert.equal(typeof f.data.people[61].last_attempt.known.attribution_fingerprint, 'string');
+  assert.equal(f.data.people[61].verified, null);
+});
+
+test('B5.2p preserves fresh verified zero and stale verified totals without renewing timestamps', async () => {
+  for (const count of [0, 1]) {
+    const f = await storedFixture();
+    f.now = NOW;
+    await f.publish(count, new Map([['A', photos(count ? [['K3', 'Alec Price']] : [])]]));
+    const verified = clone(f.data.people[61].verified), before = clone(f.data.people[61]);
+    assert.equal((await f.store().publishStored(person, storedKeys)).verified_count, count);
+    assert.deepEqual(f.data.people[61], before);
+    f.now += 86400001;
+    const partial = await f.store().publishStored(person, storedKeys);
+    assert.equal(partial.known_count, 2 + count);
+    assert.deepEqual(f.data.people[61].verified, verified);
+    assert.equal((await f.store().read([person])).get(61).status, 'stale');
+  }
 });
 
 test('B5.2p source races and transaction failures roll back; lost commit acknowledgements reconcile', async () => {

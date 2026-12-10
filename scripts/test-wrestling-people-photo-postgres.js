@@ -21,7 +21,7 @@ function testConfig(env) {
     database: 'vmpix_wrestling_b3_test', ssl: false, max: 2, connectionTimeoutMillis: 3000, idleTimeoutMillis: 1000 };
 }
 
-test('isolated PostgreSQL: B5.2p stored-only publication, expired operations, restart and preservation', {
+test('isolated PostgreSQL: B5.3a shared attribution, expired operations, restart and preservation', {
   skip: process.env.WRESTLING_PHOTO_TEST_MODE !== 'isolated-b3' ? 'Dedicated local test database is not configured.' : false
 }, async () => {
   const config = testConfig(process.env);
@@ -37,7 +37,9 @@ test('isolated PostgreSQL: B5.2p stored-only publication, expired operations, re
     await db.query(`CREATE SCHEMA ${schema}`); created = true;
     await db.query(`CREATE TABLE wrestling_people (id integer PRIMARY KEY, name text, aliases text[], teams text[]);
       CREATE TABLE wrestling_shows (id integer PRIMARY KEY, show_id integer, show_key text, promotion text, date text, show_date date, matches jsonb);
-      INSERT INTO wrestling_people VALUES (61, 'Alec Price', ARRAY['The Prize City OG'], ARRAY['Bustah and the Brain']);
+      INSERT INTO wrestling_people VALUES (61, 'Alec Price', ARRAY['The Prize City OG'], ARRAY['Bustah and the Brain']),
+        (190, 'Jordan Oliver', ARRAY['Smiley', 'Bustah and the Brain'], '{}'),
+        (150, 'Gabriel Skye', ARRAY['Smiley'], '{}'), (325, 'Tristen Thai', ARRAY['Tristen Thai'], '{}');
       INSERT INTO wrestling_shows VALUES (1, 1, 'fixture', 'fixture', '12/10/26', '2026-12-10', '[]');`);
     const ddl = fs.readFileSync(path.join(__dirname, '..', 'schema.sql'), 'utf8');
     const start = ddl.indexOf('CREATE TABLE IF NOT EXISTS wrestling_photo_album_metadata');
@@ -78,6 +80,31 @@ test('isolated PostgreSQL: B5.2p stored-only publication, expired operations, re
     assert.deepEqual((await db.query('SELECT * FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0], rowBefore);
     assert.deepEqual(await fingerprints(), before);
     assert.equal((await store().read([person])).get(61).knownCount, 2);
+    // Shared albums need no per-person resolution history. Team-only/ambiguous/composite
+    // captions are excluded and duplicate ImageKeys count once across albums.
+    await store().saveAlbum('C', photos([['J1', 'Jordan Oliver; Gabriel Skye'], ['G1', 'Gabriel Skye'],
+      ['T1', ' Tristen  Thai '], ['Ambiguous', 'Smiley'], ['TeamOnly', 'Bustah and the Brain'],
+      ['Composite', 'Jordan Oliver, Someone'], ['Substring', 'Jordan Oliver Jr.']]));
+    await store().saveAlbum('D', photos([['i-J1', 'Jordan Oliver']]));
+    const sharedBefore = await fingerprints();
+    for (const [id, count] of [[190, 1], [150, 2], [325, 1]]) {
+      const source = await store().readSource(id);
+      const result = await withWrestlingPhotoRefreshGate(db, gate => store(gate.db).publishStored(source, []));
+      assert.equal(result.status, 'partial'); assert.equal(result.known_count, count);
+      assert.equal(result.provider_requests, 0); assert.equal(result.known_coverage.resolved_album_count, 0);
+      assert.equal(result.known_coverage.scope, 'shared_stored_album_captions');
+      assert.equal((await store().read([source])).get(id).knownCount, count);
+      const known = (await db.query('SELECT last_attempt FROM wrestling_person_photo_counts WHERE person_id=$1', [id])).rows[0].last_attempt.known;
+      assert.deepEqual(known.albums.map(album => album.album_id), id === 190 ? ['C', 'D'] : ['C']);
+    }
+    assert.deepEqual(await fingerprints(), sharedBefore);
+    // Removing a person's resolution history no longer removes exact canonical matches.
+    const jordan = await store().readSource(190);
+    await db.query("UPDATE wrestling_people SET aliases = ARRAY['Smiley', 'Jordan Oliver'] WHERE id=150");
+    assert.equal((await store().read([jordan])).get(190).knownCount, null);
+    const collision = await withWrestlingPhotoRefreshGate(db, gate => store(gate.db).publishStored(jordan, []));
+    assert.equal(collision.status, 'unavailable'); assert.equal(collision.known_count, null);
+    await db.query("UPDATE wrestling_people SET aliases = ARRAY['Smiley'] WHERE id=150");
     // A complete zero is retained unchanged; an aged zero is not re-verified by stored publication.
     now++;
     await store().publish(person, store().newAttempt(), { person_id: 61, complete: true, status: 'complete',
@@ -88,12 +115,13 @@ test('isolated PostgreSQL: B5.2p stored-only publication, expired operations, re
     assert.equal((await publish()).known_count, 2);
     assert.deepEqual((await db.query('SELECT verified FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0].verified, verified);
     assert.equal((await store().read([person])).get(61).status, 'stale');
-    // Source changes cannot reuse an old attribution certificate or fabricate a zero.
+    // A changed alias invalidates old evidence; an explicit shared publication can still
+    // establish the remaining canonical-name subset, never a verified total.
     await db.query("UPDATE wrestling_people SET aliases = '{}' WHERE id=61");
     const changed = await store().readSource(61);
-    const unavailable = await withWrestlingPhotoRefreshGate(db, gate => store(gate.db).publishStored(changed, keys));
-    assert.equal(unavailable.known_count, null); assert.equal(unavailable.status, 'unavailable');
-    assert.equal((await store().read([changed])).get(61).knownCount, null);
+    const partial = await withWrestlingPhotoRefreshGate(db, gate => store(gate.db).publishStored(changed, keys));
+    assert.equal(partial.known_count, 1); assert.equal(partial.status, 'partial');
+    assert.equal((await store().read([changed])).get(61).knownCount, 1);
     assert.deepEqual((await db.query('SELECT verified FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0].verified, verified);
     assert.equal(db.totalCount, db.idleCount); assert.equal(db.waitingCount, 0);
   } finally {

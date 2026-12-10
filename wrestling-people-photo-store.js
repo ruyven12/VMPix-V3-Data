@@ -19,8 +19,17 @@ const timestamp = value => value instanceof Date ? value.getTime() : Date.parse(
 // Calculated by PostgreSQL, so public reads do not transfer or scan provider photo populations.
 const RELATIONSHIPS_SQL = `(SELECT md5(coalesce(jsonb_agg(s ORDER BY s.id), '[]'::jsonb)::text)
   FROM (SELECT id, show_id, show_key, promotion, date, show_date, matches FROM wrestling_shows) s)`;
+// Shared attribution depends on every owner's names/aliases and team labels. This small roster
+// fingerprint is an uncorrelated scalar; public reads never inspect stored photo captions.
+const ATTRIBUTION_SQL = `(SELECT md5(coalesce(jsonb_agg(jsonb_build_array(id, name, aliases, teams)
+  ORDER BY id), '[]'::jsonb)::text) FROM wrestling_people)`;
+const ATTRIBUTION_ROSTER_SQL = `SELECT id, name, aliases, teams, ${ATTRIBUTION_SQL} AS attribution_fingerprint
+  FROM wrestling_people ORDER BY id`;
+const SHARED_ALBUM_IDS_SQL = 'SELECT album_id FROM wrestling_photo_album_metadata ORDER BY album_id LIMIT 1001';
 const SOURCE_SQL = `SELECT p.*, ${RELATIONSHIPS_SQL} AS relationship_fingerprint FROM wrestling_people p WHERE id = $1`;
 const LOAD_SQL = `SELECT c.*, to_jsonb(p) AS current_person, ${RELATIONSHIPS_SQL} AS current_relationship_fingerprint,
+  CASE WHEN c.last_attempt->'known' ? 'attribution_fingerprint' THEN ${ATTRIBUTION_SQL}
+    ELSE NULL END AS current_attribution_fingerprint,
   coalesce((SELECT jsonb_agg(jsonb_build_object('album_id', a.album_id, 'fingerprint', a.fingerprint, 'verified_at', a.verified_at))
     FROM wrestling_photo_album_metadata a WHERE a.album_id IN
       (SELECT entry->>'album_id' FROM jsonb_array_elements(coalesce(c.verified->'albums', '[]'::jsonb)
@@ -44,6 +53,19 @@ const STORED_RESOLUTIONS_SQL = `SELECT DISTINCT r.key, r.value->>'albumId' AS al
   FROM wrestling_photo_refresh_operations o CROSS JOIN LATERAL jsonb_each(o.data->'resolutions') r
   WHERE o.data->'people'->$1->>'source_signature' = $2 AND r.key = ANY($3::text[])
   LIMIT 1001`;
+
+function sharedIdentityTokens(person, roster) {
+  const owners = new Map(), teams = new Set();
+  for (const row of roster) {
+    words(row.teams).forEach(token => teams.add(token));
+    for (const token of new Set([normalize(row.name), ...words(row.aliases)].filter(Boolean))) {
+      if (!owners.has(token)) owners.set(token, new Set());
+      owners.get(token).add(Number(row.id));
+    }
+  }
+  return new Set([normalize(person.name), ...words(person.aliases)].filter(token =>
+    token && owners.get(token)?.size === 1 && owners.get(token).has(Number(person.id)) && !teams.has(token)));
+}
 
 function albumRecord(albumId, photos) {
   const coverage = photos?.aggregation;
@@ -72,6 +94,7 @@ function project(row, requestedPerson, now, maxAgeMs) {
     && Number.isSafeInteger(k.photo_count) && k.photo_count >= 0 && validTime(k.calculated_at)
     && Date.parse(k.calculated_at) <= now && Array.isArray(k.albums) && k.albums.length > 0
     && k.identity_fingerprint === identity(requestedPerson) && k.identity_fingerprint === identity(row.current_person)
+    && (!Object.hasOwn(k, 'attribution_fingerprint') || k.attribution_fingerprint === row.current_attribution_fingerprint)
     && k.relationship_fingerprint === row.current_relationship_fingerprint
     && k.albums.every(album => current.get(album.album_id)?.fingerprint === album.fingerprint);
   const known = { knownCount: knownValid ? k.photo_count : null, knownAt: knownValid ? k.calculated_at : null,
@@ -142,7 +165,7 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
     await db.query(ATTEMPT_SQL, [personId, null, JSON.stringify(last), attempt.started_at]);
   }
   // Provider-free publication: this store imports only crypto and database safety helpers.
-  // Expired operations are attribution evidence, never permission to renew verification.
+  // Shared captions establish only known subsets; individual coverage still owns verification.
   async function publishStored(person, resolutionKeys) {
     if (!Array.isArray(resolutionKeys) || resolutionKeys.length > 500
       || resolutionKeys.some(key => !/^[a-f0-9]{64}$/.test(key))) throw fail('stored_publication_limit');
@@ -173,10 +196,15 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
           if (!candidates.has(row.key)) candidates.set(row.key, new Set());
           candidates.get(row.key).add(row.album_id);
         }
-        const ids = [...new Set([...candidates.values()].filter(values => values.size === 1)
+        const resolvedIds = [...new Set([...candidates.values()].filter(values => values.size === 1)
           .map(values => [...values][0]).filter(id => typeof id === 'string' && /^[A-Za-z0-9]+$/.test(id)))].sort();
-        const matched = new Set(), albums = [];
-        const tokens = new Set([normalize(person.name), ...words(person.aliases)].filter(Boolean));
+        const roster = (await client.query(ATTRIBUTION_ROSTER_SQL)).rows;
+        const attributionFingerprint = roster[0]?.attribution_fingerprint;
+        if (!attributionFingerprint) throw fail('source_changed');
+        const ids = (await client.query(SHARED_ALBUM_IDS_SQL)).rows.map(row => row.album_id);
+        if (ids.length > 1000) throw fail('stored_publication_limit');
+        const matched = new Set(), albums = [], contributingAlbums = [];
+        const tokens = sharedIdentityTokens(person, roster);
         let records = 0, staleAlbums = 0;
         // Read one bounded album at a time; do not load the whole archive into memory.
         for (const id of ids) {
@@ -195,26 +223,36 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
           if (!acceptableAge(row.verified_at)) staleAlbums++;
           albums.push({ album_id: id, fingerprint: album.fingerprint, verified_at: album.verified_at,
             pages: album.metadata.coverage.pages, image_records: album.metadata.coverage.image_records });
+          let contributes = false;
           album.metadata.photos.forEach(photo => {
-            if (photo.caption.split(';').map(normalize).some(token => tokens.has(token))) matched.add(photo.image_key);
+            if (photo.caption.split(';').map(normalize).some(token => tokens.has(token))) {
+              matched.add(photo.image_key); contributes = true;
+            }
           });
+          if (contributes) contributingAlbums.push(albums[albums.length - 1]);
         }
         const resolvedKeys = [...candidates.values()].filter(values => values.size === 1
           && albums.some(album => album.album_id === [...values][0])).length;
-        const coverage = { complete_album_count: albums.length, resolved_album_count: ids.length,
+        const coverage = { complete_album_count: albums.length, resolved_album_count: resolvedIds.length,
+          shared_album_count: albums.length,
           candidate_count: keys.length, unresolved_albums: keys.length - resolvedKeys,
-          missing_stored_albums: ids.length - albums.length, stale_album_count: staleAlbums,
-          provider_failures: 0, image_records: records, scope: 'resolved_match_albums_of_related_shows',
+          missing_stored_albums: resolvedIds.filter(id => !albums.some(album => album.album_id === id)).length,
+          stale_album_count: staleAlbums,
+          provider_failures: 0, image_records: records, scope: 'shared_stored_album_captions',
+          attribution: 'unique_exact_name_or_alias_v1',
           mode: 'stored_metadata_only', historical: true };
         const evidence = { definition: DEFINITION, person_id: Number(person.id), photo_count: matched.size,
-          identity_fingerprint: identity(person), relationship_fingerprint: person.relationship_fingerprint, albums, coverage };
+          identity_fingerprint: identity(person), attribution_fingerprint: attributionFingerprint,
+          // Public reads validate only albums supporting this person's positive subset.
+          relationship_fingerprint: person.relationship_fingerprint, albums: contributingAlbums, coverage };
         const fingerprint = hash(evidence);
         const unchanged = previous?.last_attempt?.publication_fingerprint === fingerprint;
         expected = unchanged ? previous.last_attempt : { ...attempt, finished_at: attempt.started_at,
           status: matched.size > 0 ? 'partial' : 'unavailable', reason: 'stored_metadata_only',
           publication_fingerprint: fingerprint,
           // An incomplete zero is not evidence of an empty archive.
-          known: matched.size > 0 ? { ...evidence, calculated_at: attempt.started_at } : null };
+          known: matched.size > 0 ? { ...evidence, calculated_at:
+            existing.knownCount === matched.size ? existing.knownAt : attempt.started_at } : null };
         if (!unchanged) {
           const saved = await client.query(ATTEMPT_SQL, [person.id, null, JSON.stringify(expected), attempt.started_at]);
           if (!saved.rows.length) throw fail('superseded_attempt');
@@ -319,4 +357,4 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
 }
 
 module.exports = { createWrestlingPeoplePhotoStore, identity, albumRecord, project, DEFINITION,
-  SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL, STORED_RESOLUTIONS_SQL };
+  SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL, STORED_RESOLUTIONS_SQL, ATTRIBUTION_ROSTER_SQL, SHARED_ALBUM_IDS_SQL };
