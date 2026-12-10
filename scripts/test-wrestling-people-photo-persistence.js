@@ -22,6 +22,7 @@ const complete = (count, ids = ['A']) => ({ person_id: 61, status: 'complete', c
 
 // SQL boundary fixture: transaction rollback, restart, read-back and competing attempts, no network.
 function fixture() {
+  const f = { now: NOW, source: clone(person), otherPeople: [], calls: [], active: 0, fail: null,
     resolutions: [], signature: identity(person) + ':' + person.relationship_fingerprint,
     data: { people: {}, albums: {} } };
   const roster = () => [f.source, ...f.otherPeople].filter(Boolean).sort((a, b) => a.id - b.id);
