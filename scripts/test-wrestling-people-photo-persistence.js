@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { createWrestlingPeoplePhotoStore, SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL } = require('../wrestling-people-photo-store');
+const { createWrestlingPeoplePhotoStore, identity, SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL, STORED_RESOLUTIONS_SQL } = require('../wrestling-people-photo-store');
 const NOW = Date.parse('2026-12-10T12:00:00Z');
 const person = { id: 61, name: 'Alec Price', aliases: ['The Prize City OG'], teams: ['Bustah and the Brain'], relationship_fingerprint: 'source-a' };
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -21,11 +21,14 @@ const complete = (count, ids = ['A']) => ({ person_id: 61, status: 'complete', c
 // SQL boundary fixture: transaction rollback, restart, read-back and competing attempts, no network.
 function fixture() {
   const f = { now: NOW, source: clone(person), calls: [], active: 0, fail: null,
+    resolutions: [], signature: identity(person) + ':' + person.relationship_fingerprint,
     data: { people: {}, albums: {} } };
   async function query(sql, values = [], tx) {
     f.calls.push(sql);
     if (f.fail === sql) throw Error('synthetic database failure');
     const data = tx?.data || f.data;
+    if (sql === STORED_RESOLUTIONS_SQL) return { rows: values[1] === f.signature
+      ? clone(f.resolutions.filter(row => values[2].includes(row.key))) : [] };
     if (sql === SOURCE_SQL) return { rows: f.source && f.source.id === values[0] ? [clone(f.source)] : [] };
     if (sql === LOAD_SQL) return { rows: values[0].flatMap(id => data.people[id] ? [{ ...clone(data.people[id]), current_person: clone(f.source),
       current_relationship_fingerprint: f.source.relationship_fingerprint,
@@ -71,6 +74,80 @@ function fixture() {
   };
   return f;
 }
+
+const storedKeys = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)];
+async function storedFixture() {
+  const f = fixture();
+  await f.store().saveAlbum('A', photos([['i-K1', ' Alec  Price '], ['Team', 'Bustah and the Brain']]));
+  await f.store().saveAlbum('B', photos([['K1', 'Alec Price'], ['K2', 'The Prize City OG'], ['Comma', 'Alec Price, Someone']]));
+  f.resolutions = [{ key: storedKeys[0], album_id: 'A' }, { key: storedKeys[1], album_id: 'B' }];
+  f.now += 86400001; // Expired scan operations are not fresh verification.
+  f.calls = [];
+  return f;
+}
+
+test('B5.2p historical stored metadata yields deduplicated partials, no album writes, and idempotent restart', async () => {
+  const f = await storedFixture(), before = clone(f.data.albums);
+  const first = await f.store().publishStored(person, storedKeys);
+  assert.equal(first.known_count, 2); assert.equal(first.status, 'partial');
+  assert.equal(first.provider_requests, 0); assert.equal(first.known_coverage.unresolved_albums, 1);
+  assert.equal(first.known_coverage.stale_album_count, 2);
+  assert.equal(f.data.people[61].verified, null);
+  assert.deepEqual(f.data.albums, before);
+  const countBefore = f.calls.filter(sql => sql === ATTEMPT_SQL).length;
+  f.now++;
+  const repeat = await f.store().publishStored(person, storedKeys);
+  assert.equal(repeat.unchanged, true); assert.equal(repeat.known_count_at, first.known_count_at);
+  assert.equal(f.calls.filter(sql => sql === ATTEMPT_SQL).length, countBefore);
+  assert.ok(!f.calls.includes(ALBUM_SQL)); assert.equal(f.active, 0);
+  const api = (await f.store().read([person])).get(61);
+  assert.equal(api.knownCount, 2); assert.equal(api.knownStatus, 'partial'); assert.equal(api.complete, false);
+});
+
+test('B5.2p missing, corrupt, ambiguous and future metadata never falls back or confirms zero', async () => {
+  for (const mode of ['missing', 'corrupt', 'ambiguous', 'future', 'zero', 'source']) {
+    const f = await storedFixture();
+    f.resolutions = [{ key: storedKeys[0], album_id: 'A' }];
+    if (mode === 'missing') delete f.data.albums.A;
+    if (mode === 'corrupt') f.data.albums.A.fingerprint = 'wrong';
+    if (mode === 'ambiguous') f.resolutions.push({ key: storedKeys[0], album_id: 'B' });
+    if (mode === 'future') f.data.albums.A.verified_at = new Date(f.now + 1).toISOString();
+    if (mode === 'zero') await f.store().saveAlbum('A', photos([]));
+    if (mode === 'source') f.signature = 'stale-source';
+    const result = await f.store().publishStored(person, storedKeys);
+    assert.equal(result.status, 'unavailable', mode); assert.equal(result.known_count, null, mode);
+    assert.equal(result.provider_requests, 0); assert.equal(f.data.people[61].verified, null);
+    assert.equal((await f.store().read([person])).get(61).status, 'unavailable');
+  }
+});
+
+test('B5.2p preserves fresh verified zero and stale verified totals without renewing timestamps', async () => {
+  const f = await storedFixture();
+  f.now = NOW;
+  await f.publish(0, new Map([['A', photos([])]]));
+  const verified = clone(f.data.people[61].verified);
+  assert.equal((await f.store().publishStored(person, storedKeys)).verified_count, 0);
+  assert.deepEqual(f.data.people[61].verified, verified);
+  f.now += 86400001;
+  const partial = await f.store().publishStored(person, storedKeys);
+  assert.equal(partial.known_count, 2);
+  assert.deepEqual(f.data.people[61].verified, verified);
+  assert.equal((await f.store().read([person])).get(61).status, 'stale');
+});
+
+test('B5.2p source races and transaction failures roll back; lost commit acknowledgements reconcile', async () => {
+  const f = await storedFixture();
+  f.source.aliases = [];
+  await assert.rejects(f.store().publishStored(person, storedKeys), { code: 'source_changed' });
+  assert.equal(f.data.people[61], undefined);
+  f.source = clone(person); f.fail = ATTEMPT_SQL;
+  await assert.rejects(f.store().publishStored(person, storedKeys));
+  assert.equal(f.data.people[61], undefined); assert.equal(f.active, 0);
+  f.fail = null; f.lostCommitAck = true;
+  assert.equal((await f.store().publishStored(person, storedKeys)).known_count, 2);
+  assert.equal(f.active, 0);
+  await assert.rejects(f.store().publishStored(person, Array(501).fill(storedKeys[0])), { code: 'stored_publication_limit' });
+});
 
 test('verified totals and complete album metadata survive a new store instance', async () => {
   const f = fixture();
@@ -347,4 +424,54 @@ test('actual refresh handler requires explicit admin authentication and confirma
   req.body.confirm = false; await handler(req, res); assert.equal(res.code, 400); assert.equal(publications, 0);
   req.body.confirm = true; await handler(req, res); assert.equal(res.value.status, 'complete'); assert.equal(publications, 1);
   assert.equal(ctx.wrestlingPeoplePhotoRefreshes.size, 0);
+});
+
+test('B5.2p actual protected operation route never invokes coordinator/provider, including missing metadata', async () => {
+  const { EventEmitter } = require('node:events');
+  let chain, publications = 0, providerCalls = 0, warningsFail = false, session = null;
+  const forbidden = () => { providerCalls++; throw Error('Provider path forbidden'); };
+  const ctx = vm.createContext({ Number, Map, Set, String, AbortController, crypto: require('node:crypto'),
+    app: { use: (_path, ...handlers) => { chain = handlers; } }, express: { json: () => (_req, _res, next) => next() },
+    getConfiguredAdminSecrets: () => ['synthetic'], adminTokenMatches: token => token === 'synthetic',
+    v3AdminAuthRouter: { censusBatchCors: (_req, _res, next) => next(), authorizeSession: async () => session },
+    dbPool: {}, WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS: 600000,
+    withWrestlingPhotoRefreshGate: async (_db, work) => work({ db: {}, assertOwned() {} }),
+    createWrestlingPeoplePhotoStore: () => ({ readSource: async id => id === 61 ? person : null,
+      publishStored: async (_person, keys) => { publications++; assert.equal(keys.length, 1);
+        return { person_id: 61, status: 'unavailable', known_count: null, provider_requests: 0 }; } }),
+    buildWrestlingPeoplePhotoAggregationLookupEntries: () => [],
+    getWrestlingPeoplePhotoAggregationMatchedMatches: async (_entries, warnings) => {
+      if (warningsFail) warnings.push('failed'); return [{ show_id: 1 }, { show_id: 2 }]; },
+    doesWrestlingPeoplePhotoAggregationMatchRowMatchLookupEntries: row => row.show_id === 1,
+    getWrestlingPeoplePhotoAggregationShowIdentity: row => String(row.show_id),
+    getWrestlingPeoplePhotoAggregationShowMatchRowsForMatchedEvents: async related => {
+      assert.equal(related.length, 1);
+      return [{ id: 1, show_id: 1, match: {} }, { id: 2, show_id: 2, match: {} }]; },
+    getWrestlingPeoplePhotoRefreshCoordinator: forbidden, fetchSmugJson: forbidden,
+    resolveSmugWrestlingMatchAlbum: forbidden, buildWrestlingPeoplePagePhotoAggregation: forbidden });
+  vm.runInContext(fn('publishWrestlingStoredPhotoCounts') + '\n' + fn('handleWrestlingPeoplePhotoRefreshOperation'), ctx);
+  const start = server.indexOf("app.use('/api/admin/wrestling/people/photo-count/operations'");
+  vm.runInContext(server.slice(start, server.indexOf('\n\n', start)), ctx);
+  async function request(token, body, adminSession = null) {
+    session = adminSession;
+    const req = Object.assign(new EventEmitter(), { path: '/', method: 'POST', body,
+      get: name => name === 'x-admin-token' ? token : '', query: { admin_token: 'synthetic' } });
+    const res = Object.assign(new EventEmitter(), { code: 200, writableEnded: false, set() {},
+      status(code) { this.code = code; return this; }, json(value) { this.value = value; return this; } });
+    let index = 0;
+    const next = async () => { const handler = chain[index++]; if (handler.length < 4) return handler(req, res, next); };
+    await next(); return res;
+  }
+  const body = { action: 'publish_stored', confirm: true, person_ids: [61] };
+  assert.equal((await request('', body)).code, 401);
+  assert.equal((await request('wrong', body)).code, 401);
+  assert.equal((await request('synthetic', { ...body, confirm: false })).code, 400);
+  assert.equal((await request('synthetic', { ...body, force_refresh: true })).code, 400);
+  assert.equal((await request('synthetic', { ...body, person_ids: [] })).code, 400);
+  assert.equal(publications, 0);
+  assert.equal((await request('synthetic', body)).value.people[0].status, 'unavailable');
+  assert.equal((await request('', body, true)).value.provider_requests, 0);
+  warningsFail = true;
+  assert.equal((await request('synthetic', body)).value.error, 'relationship_lookup_failed');
+  assert.equal(publications, 2); assert.equal(providerCalls, 0);
 });

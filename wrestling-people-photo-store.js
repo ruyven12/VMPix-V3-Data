@@ -40,6 +40,10 @@ const ALBUM_SQL = `INSERT INTO wrestling_photo_album_metadata (album_id, metadat
   VALUES ($1, $2::jsonb, $3, $4::timestamptz) ON CONFLICT (album_id) DO UPDATE SET
     metadata = EXCLUDED.metadata, fingerprint = EXCLUDED.fingerprint, verified_at = EXCLUDED.verified_at
   WHERE wrestling_photo_album_metadata.verified_at <= EXCLUDED.verified_at`;
+const STORED_RESOLUTIONS_SQL = `SELECT DISTINCT r.key, r.value->>'albumId' AS album_id
+  FROM wrestling_photo_refresh_operations o CROSS JOIN LATERAL jsonb_each(o.data->'resolutions') r
+  WHERE o.data->'people'->$1->>'source_signature' = $2 AND r.key = ANY($3::text[])
+  LIMIT 1001`;
 
 function albumRecord(albumId, photos) {
   const coverage = photos?.aggregation;
@@ -137,6 +141,102 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
     const last = { ...attempt, status: 'failed', reason, finished_at: new Date(clock()).toISOString() };
     await db.query(ATTEMPT_SQL, [personId, null, JSON.stringify(last), attempt.started_at]);
   }
+  // Provider-free publication: this store imports only crypto and database safety helpers.
+  // Expired operations are attribution evidence, never permission to renew verification.
+  async function publishStored(person, resolutionKeys) {
+    if (!Array.isArray(resolutionKeys) || resolutionKeys.length > 500
+      || resolutionKeys.some(key => !/^[a-f0-9]{64}$/.test(key))) throw fail('stored_publication_limit');
+    const keys = [...new Set(resolutionKeys)].sort();
+    const attempt = newAttempt();
+    const client = guardClient(await db.connect());
+    let committed = false, publicationError, expected, output;
+    try {
+      await client.query('BEGIN');
+      await client.query("SET LOCAL lock_timeout = '2s'");
+      await client.query('LOCK TABLE wrestling_people, wrestling_shows IN SHARE MODE');
+      const currentPerson = await readSource(person.id, client);
+      if (!currentPerson || identity(currentPerson) !== identity(person)
+        || currentPerson.relationship_fingerprint !== person.relationship_fingerprint) throw fail('source_changed');
+      const previous = (await client.query(LOAD_SQL, [[person.id]])).rows[0];
+      const existing = project(previous, person, clock(), maxAgeMs);
+      // A valid complete count (including zero) needs no partial replacement or new timestamp.
+      if (existing.status === 'complete') {
+        output = { person_id: person.id, status: 'complete', verified_count: existing.count,
+          verified_at: existing.verifiedAt, unchanged: true, provider_requests: 0 };
+      } else {
+        const resolutions = (await client.query(STORED_RESOLUTIONS_SQL,
+          [String(person.id), identity(person) + ':' + person.relationship_fingerprint, keys])).rows;
+        if (resolutions.length > 1000) throw fail('stored_publication_limit');
+        const candidates = new Map();
+        for (const row of resolutions) {
+          if (!keys.includes(row.key)) continue;
+          if (!candidates.has(row.key)) candidates.set(row.key, new Set());
+          candidates.get(row.key).add(row.album_id);
+        }
+        const ids = [...new Set([...candidates.values()].filter(values => values.size === 1)
+          .map(values => [...values][0]).filter(id => typeof id === 'string' && /^[A-Za-z0-9]+$/.test(id)))].sort();
+        const matched = new Set(), albums = [];
+        const tokens = new Set([normalize(person.name), ...words(person.aliases)].filter(Boolean));
+        let records = 0, staleAlbums = 0;
+        // Read one bounded album at a time; do not load the whole archive into memory.
+        for (const id of ids) {
+          const row = (await client.query('SELECT * FROM wrestling_photo_album_metadata WHERE album_id = $1 FOR SHARE', [id])).rows[0];
+          if (!row || row.metadata?.definition !== DEFINITION || !validTime(row.verified_at)
+            || timestamp(row.verified_at) > clock()) continue;
+          const photos = row.metadata.photos;
+          if (!Array.isArray(photos)) continue;
+          Object.defineProperty(photos, 'aggregation', { value: { ...row.metadata.coverage,
+            verified_at: new Date(row.verified_at).toISOString() }, configurable: true });
+          let album;
+          try { album = albumRecord(id, photos); } catch (_) { continue; }
+          if (album.fingerprint !== row.fingerprint) continue;
+          records += album.metadata.coverage.image_records;
+          if (records > 200000) throw fail('stored_publication_limit');
+          if (!acceptableAge(row.verified_at)) staleAlbums++;
+          albums.push({ album_id: id, fingerprint: album.fingerprint, verified_at: album.verified_at,
+            pages: album.metadata.coverage.pages, image_records: album.metadata.coverage.image_records });
+          album.metadata.photos.forEach(photo => {
+            if (photo.caption.split(';').map(normalize).some(token => tokens.has(token))) matched.add(photo.image_key);
+          });
+        }
+        const resolvedKeys = [...candidates.values()].filter(values => values.size === 1
+          && albums.some(album => album.album_id === [...values][0])).length;
+        const coverage = { complete_album_count: albums.length, resolved_album_count: ids.length,
+          candidate_count: keys.length, unresolved_albums: keys.length - resolvedKeys,
+          missing_stored_albums: ids.length - albums.length, stale_album_count: staleAlbums,
+          provider_failures: 0, image_records: records, scope: 'resolved_match_albums_of_related_shows',
+          mode: 'stored_metadata_only', historical: true };
+        const evidence = { definition: DEFINITION, person_id: Number(person.id), photo_count: matched.size,
+          identity_fingerprint: identity(person), relationship_fingerprint: person.relationship_fingerprint, albums, coverage };
+        const fingerprint = hash(evidence);
+        const unchanged = previous?.last_attempt?.publication_fingerprint === fingerprint;
+        expected = unchanged ? previous.last_attempt : { ...attempt, finished_at: attempt.started_at,
+          status: matched.size > 0 ? 'partial' : 'unavailable', reason: 'stored_metadata_only',
+          publication_fingerprint: fingerprint,
+          // An incomplete zero is not evidence of an empty archive.
+          known: matched.size > 0 ? { ...evidence, calculated_at: attempt.started_at } : null };
+        if (!unchanged) {
+          const saved = await client.query(ATTEMPT_SQL, [person.id, null, JSON.stringify(expected), attempt.started_at]);
+          if (!saved.rows.length) throw fail('superseded_attempt');
+        }
+        output = { person_id: person.id, status: expected.status, known_count: expected.known?.photo_count ?? null,
+          known_count_at: expected.known?.calculated_at ?? null, known_coverage: coverage,
+          last_known_good_count: previous?.verified?.photo_count ?? null, unchanged, provider_requests: 0 };
+      }
+      await client.query('COMMIT'); committed = true;
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+      publicationError = error;
+    } finally {
+      client.release(clientFailure(client) || (!committed ? new Error('publication_failed') : undefined));
+    }
+    if (expected) {
+      // Read-back also reconciles a lost COMMIT acknowledgement without replaying a write.
+      const persisted = (await retryDatabaseRead(() => db.query('SELECT * FROM wrestling_person_photo_counts WHERE person_id = $1', [person.id]))).rows[0];
+      if (hash(persisted?.last_attempt || null) !== hash(expected)) throw publicationError || fail('publication_readback_failed');
+    } else if (publicationError) throw publicationError;
+    return output;
+  }
   async function publish(person, attempt, result, albumPhotos) {
     const albums = [...albumPhotos].filter(([, photos]) => photos.aggregation?.complete)
       .map(([id, photos]) => albumRecord(id, photos)).sort((a, b) => a.album_id.localeCompare(b.album_id));
@@ -215,8 +315,8 @@ function createWrestlingPeoplePhotoStore({ db, maxAgeMs = 600000, clock = Date.n
       known_coverage: last.known?.coverage ?? null,
       last_known_good_count: persisted.verified?.photo_count ?? null, albums_persisted: albums.length };
   }
-  return { read, readAlbum, readSource, readSources, publish, newAttempt, recordFailure, saveAlbum, invalidate };
+  return { read, readAlbum, readSource, readSources, publish, publishStored, newAttempt, recordFailure, saveAlbum, invalidate };
 }
 
 module.exports = { createWrestlingPeoplePhotoStore, identity, albumRecord, project, DEFINITION,
-  SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL };
+  SOURCE_SQL, LOAD_SQL, ATTEMPT_SQL, ALBUM_SQL, STORED_RESOLUTIONS_SQL };

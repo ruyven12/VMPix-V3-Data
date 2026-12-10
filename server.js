@@ -25292,13 +25292,55 @@ function getWrestlingPeoplePhotoRefreshCoordinator() {
   return wrestlingPeoplePhotoRefreshCoordinator;
 }
 
+async function publishWrestlingStoredPhotoCounts(input, signal) {
+  if (input?.confirm !== true) throw Object.assign(new Error('confirmation_required'), { code: 'confirmation_required', status: 400 });
+  const ids = input.person_ids;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 5
+    || ids.some(id => !Number.isSafeInteger(id) || id < 1 || id > 2147483647)
+    || Object.keys(input).some(key => !['action', 'confirm', 'person_ids'].includes(key))) {
+    throw Object.assign(new Error('invalid_selection'), { code: 'invalid_selection', status: 400 });
+  }
+  return withWrestlingPhotoRefreshGate(dbPool, async gate => {
+    const store = createWrestlingPeoplePhotoStore({ db: gate.db, maxAgeMs: WRESTLING_PEOPLE_PHOTO_COUNT_CACHE_TTL_MS });
+    const people = [];
+    for (const id of [...new Set(ids)]) {
+      const person = await store.readSource(id);
+      if (!person) throw Object.assign(new Error('person_not_found'), { code: 'person_not_found', status: 404 });
+      people.push(person);
+    }
+    const results = [];
+    for (const person of people) {
+      gate.assertOwned();
+      const warnings = [];
+      const entries = buildWrestlingPeoplePhotoAggregationLookupEntries(person.name, [person]);
+      const matches = await getWrestlingPeoplePhotoAggregationMatchedMatches(entries, warnings);
+      const related = matches.filter(row => doesWrestlingPeoplePhotoAggregationMatchRowMatchLookupEntries(row, entries));
+      const identities = new Set(related.map(getWrestlingPeoplePhotoAggregationShowIdentity).filter(Boolean));
+      const rows = (await getWrestlingPeoplePhotoAggregationShowMatchRowsForMatchedEvents(related, warnings))
+        .filter(row => identities.has(getWrestlingPeoplePhotoAggregationShowIdentity(row)));
+      if (warnings.length) throw Object.assign(new Error('relationship_lookup_failed'), { code: 'relationship_lookup_failed' });
+      const keys = rows.map(row => crypto.createHash('sha256').update(JSON.stringify([
+        row.id, row.show_id, row.show_key, row.promotion, row.date, row.show_date,
+        row.match && typeof row.match === 'object' ? row.match : {}
+      ])).digest('hex'));
+      gate.assertOwned();
+      results.push(await store.publishStored(person, keys));
+    }
+    return { mode: 'stored_metadata_only', provider_requests: 0, people: results };
+  }, { signal });
+}
+
 async function handleWrestlingPeoplePhotoRefreshOperation(req, res) {
   const controller = new AbortController();
   const abort = () => { if (!res.writableEnded) controller.abort(); };
   req.once('aborted', abort); res.once('close', abort);
   try {
-    const service = getWrestlingPeoplePhotoRefreshCoordinator();
     const path = String(req.path || '/').replace(/\/$/, '');
+    // Separate database-only branch: never enters prepare(), resolver or provider photo helpers.
+    if (req.method === 'POST' && !path && req.body?.action === 'publish_stored') {
+      return res.json({ ok: true, ...await publishWrestlingStoredPhotoCounts(req.body, controller.signal) });
+    }
+    const service = getWrestlingPeoplePhotoRefreshCoordinator();
     let result;
     if (req.method === 'GET' && !path) result = { operations: await service.recent() };
     else if (req.method === 'POST' && !path && (req.body?.action || 'plan') === 'plan') result = await service.plan(req.body || {});
@@ -25315,7 +25357,8 @@ async function handleWrestlingPeoplePhotoRefreshOperation(req, res) {
   } catch (error) {
     const safe = new Set(['invalid_operation_id', 'invalid_selection', 'selection_limit', 'selection_unresolved',
       'person_not_found', 'confirmation_required', 'operation_not_found', 'operation_active', 'refresh_active',
-      'operation_selection_conflict', 'invalid_batch', 'refresh_interrupted']);
+      'operation_selection_conflict', 'invalid_batch', 'refresh_interrupted', 'stored_publication_limit',
+      'source_changed', 'relationship_lookup_failed']);
     return res.status(safe.has(error.code) ? error.status || 409 : 503).json({ ok: false,
       error: safe.has(error.code) ? error.code : 'photo_count_refresh_unavailable' });
   } finally { req.removeListener('aborted', abort); res.removeListener('close', abort); }

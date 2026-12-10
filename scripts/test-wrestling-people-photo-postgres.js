@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { Pool } = require('pg');
 const { installPoolSafety } = require('../db-resilience');
-const { createWrestlingPeoplePhotoStore } = require('../wrestling-people-photo-store');
+const { createWrestlingPeoplePhotoStore, identity: personIdentity } = require('../wrestling-people-photo-store');
 const { createWrestlingPeoplePhotoRefresh, withWrestlingPhotoRefreshGate } = require('../wrestling-people-photo-refresh');
 
 function testConfig(env) {
@@ -20,6 +20,87 @@ function testConfig(env) {
   return { host: url.hostname, port: 55433, user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
     database: 'vmpix_wrestling_b3_test', ssl: false, max: 2, connectionTimeoutMillis: 3000, idleTimeoutMillis: 1000 };
 }
+
+test('isolated PostgreSQL: B5.2p stored-only publication, expired operations, restart and preservation', {
+  skip: process.env.WRESTLING_PHOTO_TEST_MODE !== 'isolated-b3' ? 'Dedicated local test database is not configured.' : false
+}, async () => {
+  const config = testConfig(process.env);
+  const schema = `wrestling_b3_test_${crypto.randomBytes(8).toString('hex')}`;
+  const db = installPoolSafety(new Pool({ ...config, options: `-c search_path=${schema}` }), () => {});
+  let created = false;
+  try {
+    const target = (await db.query(`SELECT current_database() AS db, current_user AS usr,
+      host(inet_server_addr()) AS host, inet_server_port() AS port, r.rolsuper AS superuser,
+      d.datdba = r.oid AS owner FROM pg_roles r JOIN pg_database d ON d.datname = current_database()
+      WHERE r.rolname = current_user`)).rows[0];
+    assert.deepEqual(target, { db: config.database, usr: config.user, host: '127.0.0.1', port: 55433, superuser: false, owner: true });
+    await db.query(`CREATE SCHEMA ${schema}`); created = true;
+    await db.query(`CREATE TABLE wrestling_people (id integer PRIMARY KEY, name text, aliases text[], teams text[]);
+      CREATE TABLE wrestling_shows (id integer PRIMARY KEY, show_id integer, show_key text, promotion text, date text, show_date date, matches jsonb);
+      INSERT INTO wrestling_people VALUES (61, 'Alec Price', ARRAY['The Prize City OG'], ARRAY['Bustah and the Brain']);
+      INSERT INTO wrestling_shows VALUES (1, 1, 'fixture', 'fixture', '12/10/26', '2026-12-10', '[]');`);
+    const ddl = fs.readFileSync(path.join(__dirname, '..', 'schema.sql'), 'utf8');
+    const start = ddl.indexOf('CREATE TABLE IF NOT EXISTS wrestling_photo_album_metadata');
+    const end = ddl.indexOf('CREATE TABLE IF NOT EXISTS wrestling_venues', start);
+    assert.ok(start > 0 && end > start);
+    await db.query(ddl.slice(start, end));
+    let now = Date.now();
+    const store = connection => createWrestlingPeoplePhotoStore({ db: connection || db, clock: () => now });
+    const person = await store().readSource(61), keys = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)];
+    const photos = records => {
+      const result = records.map(([image_key, caption]) => ({ image_key, caption }));
+      Object.defineProperty(result, 'aggregation', { value: { status: 'complete', complete: true, pages: 1,
+        missing_identity: 0, missing_caption: 0, image_records: result.length, verified_at: new Date(now).toISOString() } });
+      return result;
+    };
+    await store().saveAlbum('A', photos([['i-K1', 'Alec Price'], ['Team', 'Bustah and the Brain']]));
+    await store().saveAlbum('B', photos([['K1', 'Alec Price'], ['K2', 'The Prize City OG']]));
+    const operation = { started_at: new Date(now - 86400001).toISOString(), expired: true,
+      people: { 61: { source_signature: personIdentity(person) + ':' + person.relationship_fingerprint } },
+      resolutions: { [keys[0]]: { albumId: 'A' }, [keys[1]]: { albumId: 'B' } },
+      albums: { A: { image_records: 2 }, B: { image_records: 2 } } };
+    await db.query('INSERT INTO wrestling_photo_refresh_operations (operation_id, status, data) VALUES ($1, $2, $3)',
+      [crypto.randomUUID(), 'partial', operation]);
+    const fingerprints = async () => (await db.query(`SELECT
+      (SELECT md5(jsonb_agg(a ORDER BY album_id)::text) FROM wrestling_photo_album_metadata a) AS albums,
+      (SELECT md5(jsonb_agg(o ORDER BY operation_id)::text) FROM wrestling_photo_refresh_operations o) AS operations`)).rows[0];
+    const before = await fingerprints();
+    now += 86400001;
+    const publish = () => withWrestlingPhotoRefreshGate(db, gate => store(gate.db).publishStored(person, keys));
+    const first = await publish();
+    assert.equal(first.known_count, 2); assert.equal(first.status, 'partial');
+    assert.equal(first.provider_requests, 0); assert.equal(first.known_coverage.unresolved_albums, 1);
+    assert.equal(first.known_coverage.stale_album_count, 2);
+    const rowBefore = (await db.query('SELECT * FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0];
+    assert.equal(rowBefore.verified, null);
+    now++;
+    assert.equal((await publish()).unchanged, true);
+    assert.deepEqual((await db.query('SELECT * FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0], rowBefore);
+    assert.deepEqual(await fingerprints(), before);
+    assert.equal((await store().read([person])).get(61).knownCount, 2);
+    // A complete zero is retained unchanged; an aged zero is not re-verified by stored publication.
+    now++;
+    await store().publish(person, store().newAttempt(), { person_id: 61, complete: true, status: 'complete',
+      verified_count: 0, album_ids: ['Empty'] }, new Map([['Empty', photos([])]]));
+    const verified = (await db.query('SELECT verified FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0].verified;
+    assert.equal((await publish()).verified_count, 0);
+    now += 86400001;
+    assert.equal((await publish()).known_count, 2);
+    assert.deepEqual((await db.query('SELECT verified FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0].verified, verified);
+    assert.equal((await store().read([person])).get(61).status, 'stale');
+    // Source changes cannot reuse an old attribution certificate or fabricate a zero.
+    await db.query("UPDATE wrestling_people SET aliases = '{}' WHERE id=61");
+    const changed = await store().readSource(61);
+    const unavailable = await withWrestlingPhotoRefreshGate(db, gate => store(gate.db).publishStored(changed, keys));
+    assert.equal(unavailable.known_count, null); assert.equal(unavailable.status, 'unavailable');
+    assert.equal((await store().read([changed])).get(61).knownCount, null);
+    assert.deepEqual((await db.query('SELECT verified FROM wrestling_person_photo_counts WHERE person_id=61')).rows[0].verified, verified);
+    assert.equal(db.totalCount, db.idleCount); assert.equal(db.waitingCount, 0);
+  } finally {
+    if (created) await db.query(`DROP SCHEMA ${schema} CASCADE`);
+    await db.end();
+  }
+});
 
 test('PostgreSQL guard rejects production/remote/implicit configuration before connecting', () => {
   const env = { WRESTLING_PHOTO_TEST_MODE: 'isolated-b3', TEST_DATABASE_URL: 'postgres://vmpix_wrestling_b3_test:synthetic@127.0.0.1:55433/vmpix_wrestling_b3_test' };
