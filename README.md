@@ -781,3 +781,88 @@ restart and verification of original timestamps, List/Detail parity and no resca
 Run the memory fixture separately so rejection-cap tests do not contaminate peak RSS:
 
 `node --max-old-space-size=384 --test --test-name-pattern="mixed production-shaped" scripts/test-music-people-snapshot-recovery.js`
+
+## Facebook connection (SP3)
+
+`GET /api/admin/facebook/status` and bodyless `POST /api/admin/facebook/oauth/start`
+require the existing V3 Admin Bearer session, exact frontend Origin and
+`X-V3-Admin-Request: 1`. Legacy tokens/development bypass cannot authorize them.
+Session validation is read-only. Shared Admin/Todoist behavior is unchanged.
+
+Start returns an expiring `authorization_url` pointing to the backend's one-use
+`GET /api/facebook/oauth/authorize?request=...` bridge. Open it in a new tab to keep
+the source Admin's memory-only session. The first-party bridge sets a host-only,
+Secure, HttpOnly, SameSite=Lax cookie scoped to `/api/facebook/oauth/callback`, then
+redirects to Meta. Protected requests use `credentials: omit`; no third-party cookie
+is needed. The callback consumes hashed state and browser nonce once, rechecks the
+initiating Admin session, validates the target Page and permissions, then saves the
+Page token encrypted. Launch/state expire after five minutes, persist across backend
+restarts, and never store raw tickets, nonce, state, authorization codes or user tokens.
+
+The fixed callback is **`https://vmpix-data.onrender.com/api/facebook/oauth/callback`**.
+The fixed return is `https://vmpix-v3.onrender.com/admin?station=system` plus a safe
+`#facebook=connected` or allowlisted error hint. That hint is never connection proof;
+a fresh callback tab requires ordinary Admin sign-in. Requests cannot choose a return
+URL, Page, scopes or callback. No OAuth/publishing actions occur at startup.
+
+Status returns `not_configured`, `not_connected`, or `connected`, plus `configured`,
+`connected`, presence-only `configuration.required/present/missing`,
+`configuration.valid/error_code`, and a safe top-level `error_code`. The connection
+contains only `evidence: "none" | "meta_validated"`, Page `{id,name}`, `validated_at`
+and `expires_at`; no credential values. Connected requires decryptable, matching,
+unexpired V3 credentials and Meta validation no older than five minutes. Stale checks
+are deduplicated in-process. Missing/corrupt/expired/mismatched data, unavailable Meta
+or missing schema fail closed. A failed reconnect keeps the previous credential;
+a genuine consumed attempt may record an allowlisted error. Unsolicited bad state
+cannot change stored errors. Token expiry `0` for Page tokens is treated as unknown,
+not irrevocable; absent data-access expiry is also unknown and revalidation remains
+required. There is no publishing, disconnect, automatic token refresh, Instagram or
+V2 token migration in SP3. `capabilities.publishing` remains false.
+
+Manual provisioning (none of these settings or database changes were executed):
+
+1. In the backend Render environment, provide `META_APP_ID`, `META_APP_SECRET`,
+   `META_GRAPH_VERSION` (current starter `v27.0`), `META_REDIRECT_URI` (exact callback
+   above), `FACEBOOK_PAGE_ID_TARGET`, `FACEBOOK_TOKEN_ENCRYPTION_KEY`, and the existing
+   `DATABASE_URL`. Values must stay out of Git, browser configuration and logs.
+   The encryption key must be canonical base64 of 32 cryptographically random bytes,
+   separate from Todoist/Admin/Meta credentials. Preserve it across restarts. Key,
+   app, Page, graph-version or callback changes invalidate prior credential evidence;
+   coordinate key rotation with reauthorization.
+2. Apply `facebook-schema.sql` explicitly to the V3 database after reviewing the
+   target. It requires existing `admin_sessions`; app startup never executes schema.
+   The dedicated PostgreSQL tables store single-use hashes and AES-256-GCM Page-token
+   envelopes with random 12-byte IVs, authentication tags, and configuration/purpose
+   bound additional authenticated data. No plaintext token store is created.
+3. In Meta Facebook Login, register the exact callback as a Valid OAuth Redirect URI.
+   Request exactly `pages_show_list`, `pages_read_engagement`, and `pages_manage_posts`.
+   The operator must hold the Page's `CREATE_CONTENT` task and, for development or
+   Standard Access testing, an appropriate app role. Non-role users require the
+   applicable Advanced Access/App Review. No Business or Instagram permissions are
+   requested. Token exchange follows the documented server-side Graph GET flow.
+4. Render **Save only** retains environment edits without deploying; running services
+   use them only after a separately authorized deployment. Keep callback/launch query
+   strings out of infrastructure access logs as they carry short-lived OAuth material.
+   Application errors never log provider URLs/bodies, secrets, codes or state.
+
+Provider requests have an 8-second maximum per call, no redirects/retries, a 1 MiB
+response cap and at most five Page-list pages. Status has a 12-second total deadline;
+callback has 30 seconds. PostgreSQL queries have a 5-second client bound. Atomic state
+consumption precedes any exchange; final save rechecks the active Admin session and
+compares the prior credential version. An ambiguous exchange is never replayed.
+
+Safe errors: `AUTH_STATE`, `AUTH_DENIED`, `AUTH_SESSION`, `AUTH_CONFIG`, `AUTH_EXCHANGE`,
+`AUTH_PERMISSION`, `AUTH_TARGET`, `AUTH_TOKEN`, `AUTH_PROVIDER`, `AUTH_STORAGE`,
+`AUTH_CONFLICT`. Schema/storage unavailability is `AUTH_STORAGE`, never Connected.
+
+Focused controlled checks: `node --test scripts/test-facebook-status.js scripts/test-facebook-oauth.js`.
+Tests use synthetic Admin sessions, fake persistence, captured SQL and mocked Meta
+responses. **Actual PostgreSQL execution/concurrency and live Meta OAuth were not
+exercised**; no pre-existing safe isolated PostgreSQL runner was available.
+
+References: [Meta manual login flow](https://developers.facebook.com/documentation/facebook-login/guides/advanced/manual-flow),
+[long-lived tokens](https://developers.facebook.com/documentation/facebook-login/guides/access-tokens/get-long-lived),
+[Page permissions](https://developers.facebook.com/docs/graph-api/reference/page/feed/),
+[token validation](https://developers.facebook.com/docs/graph-api/reference/debug_token/),
+[app roles](https://developers.facebook.com/documentation/development/build-and-test/app-roles),
+[Render environment settings](https://render.com/docs/configure-environment-variables).

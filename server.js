@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { AsyncLocalStorage } = require('async_hooks');
 const express = require('express');
 const { createV3AdminAuthRouter } = require('./v3-admin-auth');
+const { createFacebookRouters } = require('./facebook-status');
 const { buildWrestlingMissingDataResponse } = require('./wrestling-missing-data');
 const { buildExactDuplicatesResponse } = require('./exact-duplicates');
 const { buildPossibleDuplicatesResponse } = require('./possible-duplicates');
@@ -656,6 +657,11 @@ function logStartupEnvironmentWarnings() {
 app.use('/api/contact', createContactRouter());
 
 const v3AdminAuthRouter = createV3AdminAuthRouter({ db: dbPool });
+
+// Facebook status requires V3 sessions only, before legacy bypass/shared CORS.
+const facebook = createFacebookRouters({ adminAuth: v3AdminAuthRouter, db: dbPool });
+app.use('/api/admin/facebook', facebook.adminRouter);
+app.use('/api/facebook/oauth', facebook.oauthRouter);
 
 // Census batch control owns its CORS/auth before shared middleware. Session checks
 // are read-only, including POST previews; no session activity write or dev bypass.
