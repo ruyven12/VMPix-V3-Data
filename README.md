@@ -856,9 +856,71 @@ Safe errors: `AUTH_STATE`, `AUTH_DENIED`, `AUTH_SESSION`, `AUTH_CONFIG`, `AUTH_E
 `AUTH_CONFLICT`. Schema/storage unavailability is `AUTH_STORAGE`, never Connected.
 
 Focused controlled checks: `node --test scripts/test-facebook-status.js scripts/test-facebook-oauth.js`.
-Tests use synthetic Admin sessions, fake persistence, captured SQL and mocked Meta
-responses. **Actual PostgreSQL execution/concurrency and live Meta OAuth were not
-exercised**; no pre-existing safe isolated PostgreSQL runner was available.
+The original SP3 checks used synthetic Admin sessions, fake persistence, captured
+SQL and mocked Meta responses: 37 controlled tests passed. The later focused Page-name
+persistence correction also passed its targeted regression check. Live Meta OAuth
+and production schema application have not been exercised.
+
+### SP3.1 isolated PostgreSQL verification
+
+The credential-free local report `vmpix-sp31-test-result.json` records PASS on
+December 11, 2026 at 2:53 PM America/New_York: 5 tests passed, zero failed, zero
+skipped, exit code 0. The run used only `127.0.0.1:55433`, database/owner
+`vmpix_wrestling_b3_test`, and the opt-in `scripts/test-facebook-postgres.js` fixture.
+The current schema, auth/store files and fixture predate that successful report;
+the SP3.1 review reused this result rather than rerunning successful checks.
+
+The fixture validates the local database identity before creating a randomly named
+isolated schema, and removes only that schema afterward. It uses synthetic tokens
+and a random test encryption key, never the Render encryption key. Verified behavior:
+
+- Repeated schema application, including reapplication after records exist, preserves
+  connection/attempt contents and timestamps.
+- Ciphertext does not contain the synthetic plaintext token; decryption and readback
+  through a new store instance succeed, while a different key fails closed.
+- Launch tickets and OAuth state are single-use; concurrent consumption succeeds
+  exactly once. Nonce/configuration binding and initiating-session ownership hold.
+- Expired attempts and revoked, expired or idle initiating sessions fail closed;
+  the original active Admin session is unchanged.
+- Failed reconnects and stale concurrent saves preserve the valid connection.
+
+This closes the local PostgreSQL verification hold. It does not establish production
+recovery availability, production object compatibility, or live Meta authorization.
+
+### Production schema procedure — pending explicit approval
+
+1. Confirm recovery availability and the intended production database, schema and
+   provisioning role through the existing secure connection method. Use read-only
+   checks for `current_database()`, `current_user`, `current_schema()` and
+   `current_setting('search_path')`; confirm the resolved `admin_sessions` belongs to
+   the intended schema and has the expected UUID primary key/session columns.
+   Confirm schema ownership and the application's required table privileges. Keep
+   credentials out of commands/logs; the encryption key is not needed for DDL.
+2. Inspect definitions of any existing `facebook_connections`,
+   `facebook_oauth_attempts` and `facebook_oauth_attempts_expiry_idx`. `IF NOT EXISTS`
+   does not validate compatible columns, constraints or index definitions. Stop on
+   a mismatch and prepare a separately reviewed migration; do not drop or truncate
+   existing objects. Record counts if these tables already contain records.
+3. Using the verified secure production connection settings, apply only
+   `facebook-schema.sql`. The example below assumes preflight confirmed **public**
+   as the intended schema; otherwise use the separately confirmed schema identifier.
+   Pinning the schema prevents unqualified DDL from following an unexpected search
+   path. The file already owns its transaction; do not add `--single-transaction`
+   and do not apply the entire `schema.sql`.
+
+   ```powershell
+   psql -X -v ON_ERROR_STOP=1 --command="SET search_path=public; SET lock_timeout='5s'; SET statement_timeout='60s';" --file="C:\Users\deysx\Documents\GitHub\VMPix-V3-Data\facebook-schema.sql"
+   ```
+
+4. Verify both table definitions in the approved schema: primary/unique keys, check
+   constraints, the `admin_sessions` foreign key, expiry index, ownership and runtime
+   permissions. Newly created tables should be empty; reapplication must preserve
+   existing record counts. Inspect metadata/counts only, not stored credentials.
+5. On an error before commit, `ON_ERROR_STOP` exits and the open transaction rolls
+   back when the connection closes. Investigate before retrying. After a successful
+   commit, do not drop the tables to recover from an application issue; stop and use
+   the separately approved recovery process if needed. Preserve the encryption key.
+   Deployment and live OAuth remain separate approval steps.
 
 References: [Meta manual login flow](https://developers.facebook.com/documentation/facebook-login/guides/advanced/manual-flow),
 [long-lived tokens](https://developers.facebook.com/documentation/facebook-login/guides/access-tokens/get-long-lived),
