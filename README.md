@@ -166,11 +166,20 @@ before such a rollback. Review startup migrations and environment settings for a
 
 ### Publication contract
 
-An event must have the exact `public-confirmed` label, a nonempty title, a valid
-structured scheduled date, and belong to that project. It must be incomplete,
+An event must have the exact `public-confirmed` or `public-interested` label, a
+nonempty title, a valid structured scheduled date, and belong to that project.
+`public-confirmed` publishes status `confirmed`; `public-interested` publishes
+`interested`. Confirmed takes precedence when both labels exist. Without either
+label the task stays private. It must be incomplete,
 not deleted, top-level, and non-recurring. `cancelled`, `draft`, or `tentative`
 labels override approval. Invalid/ineligible tasks are omitted. Conflicting copies
 of the same task during pagination reject the whole scan; identical copies are deduplicated.
+Status changes retain the Todoist task ID as `event_id`; each successful scan replaces
+the existing snapshot, so changing labels does not duplicate events and removing both
+public labels withdraws the event. Status uses the existing JSONB event field; no schema
+migration is required. CAL-H2 uses publication policy `voodoo-gigs-public-status-v2`:
+previous-policy snapshots remain unavailable until the next successful scheduled refresh.
+This does not change the OAuth configuration fingerprint or require reauthorization.
 
 Optional description fields are single lines, with these exact prefixes:
 
@@ -185,7 +194,7 @@ Returned titles/descriptions are **plain text**; clients must use text rendering
 not HTML insertion. Limits: title 500, location 300, public description 2000 characters.
 
 Events contain only `event_id`, `title`, `date`, `start_time`, `all_day`, `location`,
-`status` (`confirmed`), and `description`. IDs remain opaque strings. The envelope
+`status` (`confirmed` or `interested`), and `description`. IDs remain opaque strings. The envelope
 declares `America/New_York`. Date-only values retain their calendar date. Fixed
 instants convert to New York; floating times are interpreted there. Nonexistent or
 ambiguous floating DST times are withheld; use an explicitly fixed time instead.
@@ -268,7 +277,12 @@ while awaiting the request and must not treat an error as an empty calendar.
 `GET /api/admin/calendar/status` is protected and no-store. It reports the integration
 and public-visibility flags, configuration,
 authorization availability, last success, snapshot age/count, refresh status, and a
-sanitized error code. It does not query Todoist or expose task/token payloads. Operational
+sanitized error code. The additive `published_status_counts` field contains
+`{ confirmed, interested }` counts for a structurally validated stored snapshot matching
+the current policy and credential version, or `null` when unavailable. A valid empty
+snapshot reports both as zero. These are stored counts, including when stale or blocked;
+read them alongside last success, snapshot age and authorization, never as proof of live
+publication. It does not query Todoist or expose task/token payloads. Operational
 logs contain status/error codes only. The global error serializer is not used here.
 
 This checkout does not establish deployment uptime, instance count, or sleeping policy.

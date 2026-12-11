@@ -8,7 +8,7 @@ const { EventEmitter } = require('node:events');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const { mock } = require('node:test');
-const { createCalendar, normalizeTask, normalizeTasks, localInstant, publicDescription } = require('../todoist-calendar');
+const { createCalendar, normalizeTask, normalizeTasks, localInstant, publicDescription, publicRecords, POLICY_VERSION } = require('../todoist-calendar');
 const { PROJECT_ID, readConfig, requestJson, withDbLock } = require('../todoist-auth');
 
 const BASE_NOW = Date.parse('2026-10-01T12:00:00Z');
@@ -137,6 +137,28 @@ test('exact project + explicit approval; every exclusion fails closed', () => {
     assert.equal(normalizeTask(task(change), BASE_NOW), null, JSON.stringify(change));
   }
   assert.equal(normalizeTask(null, BASE_NOW), null);
+});
+
+test('CAL-H2: exact public labels select status with confirmed precedence and private exclusions', () => {
+  for (const [labels, status] of [
+    [['public-interested'], 'interested'], [['public-confirmed'], 'confirmed'],
+    [['public-interested', 'public-confirmed'], 'confirmed'], [['public-confirmed', 'public-interested'], 'confirmed']
+  ]) {
+    const result = normalizeTask(task({ labels }), BASE_NOW);
+    assert.equal(result.event.status, status);
+    assert.equal(result.event.event_id, 'taskA');
+    assert.deepEqual(publicRecords([result.event]), [result.event]);
+  }
+  for (const labels of [[], ['interested'], ['PUBLIC-INTERESTED'], ['public-interested '],
+    ...['draft', 'tentative', 'cancelled', ' Cancelled '].map(label => ['public-interested', label]),
+    ['public-interested', 'public-confirmed', 'draft']]) {
+    assert.equal(normalizeTask(task({ labels }), BASE_NOW), null);
+  }
+  const valid = normalizeTask(task({ labels: ['public-interested'] }), BASE_NOW).event;
+  for (const status of ['private', 'draft', 'Interested', '', null, 1]) {
+    assert.throws(() => publicRecords([{ ...valid, status }]), error => error.code === 'SNAPSHOT_INVALID');
+  }
+  assert.throws(() => publicRecords([valid, valid]), error => error.code === 'SNAPSHOT_INVALID');
 });
 
 test('public fields only, bounded single-line descriptions and missing values', () => {
@@ -354,6 +376,27 @@ test('project-filtered pagination, deduplication and atomic public snapshot', as
   assert(!JSON.stringify(response).match(/synthetic-access|DO-NOT-PUBLISH|PRIVATE|project_id|assignee/));
 });
 
+test('CAL-H2: label changes replace one stable event and removing both labels withdraws it', async () => {
+  const f = fixture(); await f.authorize();
+  for (const [labels, expectedStatus] of [
+    [['public-interested'], 'interested'], [['public-confirmed'], 'confirmed'],
+    [['public-confirmed', 'public-interested'], 'confirmed'], [['public-interested'], 'interested'],
+    [[], null], [['public-interested'], 'interested']
+  ]) {
+    f.pages = () => ({ results: [task({ labels }), task({ labels })], next_cursor: null });
+    const result = await f.app.refresh();
+    assert.equal(result.status, 'success');
+    assert.equal(result.count, expectedStatus ? 1 : 0);
+    const read = await f.app.readPublic();
+    assert.equal(read.httpStatus, 200);
+    assert.equal(read.body.status, expectedStatus ? 'ready' : 'empty');
+    assert.deepEqual(read.body.events.map(event => [event.event_id, event.status]), expectedStatus ? [['taskA', expectedStatus]] : []);
+    assert.equal(f.db.snapshot.policy_version, POLICY_VERSION);
+    assert.equal(f.db.snapshot.events.length, expectedStatus ? 1 : 0);
+    f.advance(300000);
+  }
+});
+
 test('approval withdrawal and complete successful empty scans replace old events', async () => {
   const f = fixture(); await f.authorize(); await f.app.refresh(); f.advance(300000);
   f.pages = () => ({ results: [task({ labels: [] })], next_cursor: null });
@@ -453,6 +496,43 @@ test('one scheduler, stop/restart and protected diagnostics do not leak or inges
   await f.app.diagnosticsHandler({}, res); assert.equal(headers['Cache-Control'], 'no-store');
   assert.equal(body.published_event_count, 1); assert.equal(f.calls.length, requests);
   assert(!JSON.stringify(body).match(/synthetic|PRIVATE|token|project_id/));
+});
+
+test('CAL-H2: Admin reports validated stored counts without querying Todoist or implying freshness', async () => {
+  const f = fixture();
+  let body;
+  const res = { set() {}, json(value) { body = value; return res; }, status() { return res; } };
+  await f.app.diagnosticsHandler({}, res);
+  assert.equal(body.published_status_counts, null);
+  await f.authorize();
+  f.pages = () => ({ results: [task(), task({ id: 'interested-task', labels: ['public-interested'] }),
+    task({ id: 'both-labels', labels: ['public-confirmed', 'public-interested'] }), task({ id: 'private-task', labels: [] })], next_cursor: null });
+  await f.app.refresh();
+  const requests = f.calls.length;
+  await f.app.diagnosticsHandler({}, res);
+  assert.deepEqual(body.published_status_counts, { confirmed: 2, interested: 1 });
+  assert.equal(body.published_event_count, 3);
+  f.advance(300000);
+  f.db.credential.blocked = true;
+  await f.app.diagnosticsHandler({}, res);
+  assert.deepEqual(body.published_status_counts, { confirmed: 2, interested: 1 });
+  assert.equal(body.authorized, false);
+  assert.equal(body.snapshot_age_seconds, 300);
+  assert.equal(f.calls.length, requests);
+  const saved = structuredClone(f.db.snapshot);
+  for (const patch of [
+    { events: [{ ...saved.events[0], status: 'private' }] },
+    { policy_version: 'voodoo-gigs-public-confirmed-v1' }, { credential_version: crypto.randomUUID() },
+    { verified_at: null }, { events: null }
+  ]) {
+    Object.assign(f.db.snapshot, saved, patch);
+    await f.app.diagnosticsHandler({}, res);
+    assert.equal(body.published_status_counts, null);
+  }
+  Object.assign(f.db.snapshot, saved, { events: [] });
+  await f.app.diagnosticsHandler({}, res);
+  assert.deepEqual(body.published_status_counts, { confirmed: 0, interested: 0 });
+  assert.equal(f.calls.length, requests);
 });
 
 test('integration wiring stays outside legacy Sheets and preserves Admin middleware', () => {

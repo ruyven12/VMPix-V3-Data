@@ -4,7 +4,7 @@ const { PROJECT_ID, readConfig, createTodoistAuth, fault, safeCode, requestJson,
 
 const TIMEZONE = 'America/New_York';
 const INTERVAL_MS = 300000;
-const POLICY_VERSION = 'voodoo-gigs-public-confirmed-v1';
+const POLICY_VERSION = 'voodoo-gigs-public-status-v2';
 const TASKS_URL = 'https://api.todoist.com/api/v1/tasks';
 const EVENT_KEYS = ['event_id', 'title', 'date', 'start_time', 'all_day', 'location', 'status', 'description'];
 const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE, year: 'numeric', month: '2-digit',
@@ -90,12 +90,13 @@ function normalizeTask(task, now) {
     typeof task.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(task.id) || task.id.startsWith('tmp-') ||
     task.checked !== false || task.is_completed === true || task.completed_at != null || task.is_deleted !== false || task.parent_id !== null ||
     !Array.isArray(task.labels) || task.labels.some(label => typeof label !== 'string') ||
-    !task.labels.includes('public-confirmed') || task.labels.some(label => ['cancelled', 'draft', 'tentative'].includes(label.trim().toLowerCase()))) return null;
+    !task.labels.some(label => label === 'public-confirmed' || label === 'public-interested') || task.labels.some(label => ['cancelled', 'draft', 'tentative'].includes(label.trim().toLowerCase()))) return null;
   const title = text(task.content, 500);
   const timing = schedule(task.due);
   if (!title || !timing || timing.end === null || timing.end <= now) return null;
   return { event: { event_id: task.id, title, date: timing.date, start_time: timing.time,
-    all_day: timing.allDay, ...publicDescription(task.description), status: 'confirmed' }, timing };
+    all_day: timing.allDay, ...publicDescription(task.description),
+    status: task.labels.includes('public-confirmed') ? 'confirmed' : 'interested' }, timing };
 }
 
 function normalizeTasks(tasks, now) {
@@ -120,7 +121,7 @@ function publicRecords(records) {
       EVENT_KEYS.some(key => !Object.prototype.hasOwnProperty.call(record, key)) ||
       typeof record.event_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(record.event_id) ||
       record.event_id.startsWith('tmp-') || ids.has(record.event_id) || typeof record.title !== 'string' || text(record.title, 500) !== record.title ||
-      !validDate(record.date) || typeof record.all_day !== 'boolean' || record.status !== 'confirmed' ||
+      !validDate(record.date) || typeof record.all_day !== 'boolean' || !['confirmed', 'interested'].includes(record.status) ||
       (record.all_day ? record.start_time !== null : typeof record.start_time !== 'string' || !timePattern.test(record.start_time)) ||
       (record.location !== null && text(record.location, 300) !== record.location) ||
       (record.description !== null && text(record.description, 2000) !== record.description)) throw fault('SNAPSHOT_INVALID');
@@ -349,10 +350,23 @@ function createCalendar({ db, env = process.env, fetchImpl = global.fetch, clock
     try { if (config.configured) row = (await query(db, READ_SNAPSHOT, [config.configurationId])).rows?.[0]; }
     catch { return res.status(503).json({ ...configuration, refresh_status: 'unavailable', last_error_code: 'DATABASE' }); }
     const verified = Date.parse(row?.verified_at);
+    // These describe a validated stored snapshot, not current public availability.
+    // Expiry/authorization remain separate diagnostics; never count an old policy or grant.
+    let publishedStatusCounts = null;
+    if (Number.isFinite(verified) && row.policy_version === POLICY_VERSION &&
+      row.credential_version && row.credential_version === row.current_credential_version) {
+      try {
+        publishedStatusCounts = publicRecords(row.events).reduce((counts, event) => {
+          counts[event.status]++;
+          return counts;
+        }, { confirmed: 0, interested: 0 });
+      } catch { /* Missing or invalid snapshots have unavailable counts, not false zeros. */ }
+    }
     return res.json({ ...configuration, authorized: !!row?.credentials_ready,
       last_successful_refresh: row?.published_at || null,
       snapshot_age_seconds: Number.isFinite(verified) ? Math.max(0, Math.floor((clock() - verified) / 1000)) : null,
       published_event_count: Array.isArray(row?.events) ? row.events.length : 0,
+      published_status_counts: publishedStatusCounts,
       last_error_code: row?.last_error_code ? safeCode({ code: row.last_error_code }) : null,
       refresh_status: !config.configured ? 'disabled' : row?.refresh_status || 'unavailable' });
   }
